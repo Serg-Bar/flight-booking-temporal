@@ -1,6 +1,6 @@
 # Flight Booking System (Temporal) — Implementation Plan
 
-> Status: **v3.1, implemented.** See README.md for how to run it, the test results and the architecture decisions. Implementation notes are at the end of this file.
+> Status: **v3.1, implemented, then revised after an independent code review.** See README.md for how to run it, the test results and the architecture decisions. §7 lists where the build differs from this plan, including the review changes.
 >
 > v2 hardened the design against every failure mode the review could find and grew to about 18–20 hours. v3 goes back to the assignment as the source of truth. It keeps the fixes that protect correctness and cost little, and it moves everything speculative to a documented limitations list. Target: about 12 hours.
 >
@@ -86,7 +86,7 @@ Temporal is the only store. The flight list is seed data in code.
 
   Duplicates therefore always get the same answer, and an old command can never overwrite newer state. The cost is one small record per order.
 - The order workflow reaches the flight workflow through an activity, because a workflow cannot send an Update to another workflow directly. The activity retries until it gets a definite answer; "seat taken" is a normal result, not an error to retry.
-- **Continue-as-new** after 500 commands. Temporal terminates a workflow run at 2,000 Updates, so a long-lived flight workflow must hand its state to a fresh run. This is about ten lines because the handlers never block.
+- **Continue-as-new** once a run has handled at least 500 commands (the count is checked after each workflow task, which can deliver several). Temporal terminates a workflow run at 2,000 Updates, so a long-lived flight workflow must hand its state to a fresh run. This is about ten lines because the handlers never block.
 - The seat rules live in a plain Go type (`Ledger`) that the workflow wraps. That is for testability, not abstraction: the rules can be tested without Temporal.
 
 ### 2.2 Order workflow
@@ -95,9 +95,9 @@ Temporal is the only store. The flight list is seed data in code.
 
 | Interaction | Type | Behaviour |
 |---|---|---|
-| Change seats | Update | Calls `Hold`. On success stores the seats and restarts the 15-minute deadline. On conflict returns the taken seats; nothing changes. |
+| Change seats | Update | Names the order `version` it was based on; an older version with different seats is rejected. Otherwise calls `Hold`. On success stores the seats, increments the version and restarts the 15-minute deadline. On conflict returns the taken seats; nothing changes. |
 | Submit payment | Update | Checks the order has seats and has not expired, sets `PAYMENT_PROCESSING`, returns immediately. |
-| Get status | Query | Status, seats, `expiresAt`, server time, failure reason, confirmation code. |
+| Get status | Query | Status, seats, version, `expiresAt`, server time, failure reason, confirmation code. A failed or expired order reports no seats. |
 
 **Concurrency rule.** Temporal runs handlers concurrently with the main workflow, switching whenever one of them waits. The seat-change handler waits on an activity, so without protection the timer could expire the order while a hold is in flight. One `workflow.Mutex` prevents this, with one rule:
 
@@ -110,8 +110,8 @@ The seat-change handler, the payment handler and the expiry branch all follow it
 **Payment sequence** (runs in the main workflow after payment is accepted):
 
 1. `ValidatePaymentCode` activity: 10 s Start-To-Close timeout, retry policy with 3 attempts, 45 s overall limit. The 15% failure is injected here.
-2. All attempts failed: release seats, status `FAILED`, reason "Payment failed after 3 attempts".
-3. Success: `ChargePayment` activity with the order ID as idempotency key (simulated, always succeeds).
+2. All attempts failed: release seats, status `FAILED`, reason "Payment could not be validated after 3 attempts".
+3. Success: `ChargePayment` activity with the order ID as idempotency key (simulated, always succeeds). If it did fail, the order fails and the seats are released.
 4. `Book` the seats. This is retried until it succeeds; nothing can take the seats, because only this order can release them.
 5. Status `CONFIRMED`, then a `SendConfirmation` activity that logs a message.
 
@@ -131,13 +131,14 @@ The seat-change handler, the payment handler and the expiry branch all follow it
 | Method & path | Purpose | Responses |
 |---|---|---|
 | `GET /api/flights` | List flights | 200 |
-| `GET /api/flights/{id}/seats` | Seat map | 200, 404 |
-| `POST /api/orders` `{flightId}` | Create order | 201, 404 |
-| `GET /api/orders/{id}` | Status snapshot | 200, 404 |
-| `PUT /api/orders/{id}/seats` `{seats}` | Change seats | 200, 409 (seat taken or wrong state), 422 |
-| `POST /api/orders/{id}/payment` `{code}` | Submit payment | 202, 409 (wrong state), 422 (bad code) |
+| `GET /api/flights/{id}/seats?orderId=` | Seat map | 200, 404, 503 |
+| `POST /api/orders` `{flightId}` | Create order | 201, 422 |
+| `GET /api/orders/{id}` | Status snapshot | 200, 404, 503 |
+| `PUT /api/orders/{id}/seats` `{seats, version}` | Change seats | 200, 409 (seat taken, wrong state, or stale version), 422, 503, 504 |
+| `POST /api/orders/{id}/payment` `{code}` | Submit payment | 202, 409 (wrong state), 422 (bad code), 503, 504 |
 
-- Go standard `net/http`. Handlers depend on a four-method interface backed by the Temporal client, so they can be tested with a fake.
+- Go standard `net/http`. Handlers depend on a five-method interface backed by the Temporal client, so they can be tested with a fake.
+- 504 means the change was sent but not answered in time. It may still be applied, so the client reads the order status instead of treating it as a failure. `version` was added after the code review (see the README).
 - The API validates input (`^\d{5}$`, seat IDs exist, no duplicates, 1 to a maximum count) before calling Temporal.
 - Errors use one shape: `{error: {code, message}}`.
 
@@ -195,7 +196,7 @@ One uncertainty: I have not confirmed how the test environment holds an activity
 | **Payment attempts as a workflow loop** | Temporal's retry policy does exactly what the assignment describes. The cost is that the UI shows "Processing payment" without "attempt 2 of 3". |
 | **Void / refund path** | The simulated charge never fails. Documented as what production needs. |
 | **Encryption of the payment code** | The code is simulated. Key management would add setup steps and code for no demonstrable benefit. The code is still kept out of logs, queries and error messages. Documented as a limitation with the fix (a Temporal Payload Codec). |
-| **`Idempotency-Key` headers and `expectedVersion`** | A repeated "create order" makes an empty order that expires by itself. A repeated seat request is harmless because it replaces the selection. A repeated payment is rejected by the status check. The core idempotency is kept without extra API surface. |
+| **`Idempotency-Key` headers and `expectedVersion`** | A repeated "create order" makes an empty order that expires by itself. A repeated payment is rejected by the status check. The core idempotency is kept without extra API surface. **Revised after the review:** a repeated seat request is harmless, but a *delayed* one was shown to overwrite a newer selection, so a `version` on seat changes was added back (§7). |
 | **`Inventory` interface for a future Postgres adapter** | Speculative. |
 | **Maximum order lifetime, pruning of old inventory records, self-healing start of flight workflows** | Speculative. |
 | **Randomized model test, replay test, history inspection, automated worker-restart and server-restart tests** | Replaced by focused tests and a demo script. |
@@ -256,7 +257,7 @@ Total: about 13 hours.
 
 This milestone does not add implementation scope.
 
-**Layout:** `cmd/api`, `cmd/worker`, `internal/{catalog, inventory, order, payment, api, config}`, `web/`.
+**Layout:** `cmd/api`, `cmd/worker`, `internal/{catalog, inventory, order, payment, api, app, config}`, `e2e/`, `web/`.
 
 ---
 
@@ -268,4 +269,13 @@ This milestone does not add implementation scope.
   - Status reads are bounded at 5 s and return 503 when no worker answers (they used to take about 9 s and return a generic 500). The UI keeps showing the last known status with a notice.
   - A payment that runs out its 45 s overall limit now reports "could not be validated in time" rather than "after 3 attempts".
 - **Minimum Go version is 1.26,** required by the Temporal Go SDK v1.52.
+
+**Changes after the independent code review** (details and evidence are in the README):
+
+- **Timeouts are reported as "outcome unknown".** A seat change or payment that gets no answer in 15 s returns 504 `timeout` (it used to surface as 500). The web app shows a neutral notice and reads the order status until it settles. Reads with no worker return 503 in both forms the server uses.
+- **`version` on seat changes.** A delayed seat request based on an older version is refused, so it cannot undo a newer selection or restart the timer.
+- **Failed and expired orders report no seats.**
+- **Worker poller setting.** Under a burst of Updates the SDK's default workflow-task pollers could leave a flight workflow's task unpolled for over a minute. The worker now uses separate pollers for its normal and sticky queues (`internal/app`). A minimal reproduction is in `e2e/repro`.
+- **Tests added:** requests queued behind a seat change, a late seat change, a failed charge, the SDK's real timeout and "no poller" errors, a payment that times out with the worker stopped, and a strict seat-race test that fails if any request goes unanswered.
+- **`make test` and `make build` install frontend dependencies** on a fresh clone.
 
