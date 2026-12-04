@@ -12,10 +12,15 @@ worker:
 api:
 	go run ./cmd/api
 
-web:
-	cd web && npm install && npm run dev
+# Frontend dependencies, installed from the lockfile when missing or out of date.
+web/node_modules: web/package.json web/package-lock.json
+	cd web && npm ci
+	@touch web/node_modules
 
-build:
+web: web/node_modules
+	cd web && npm run dev
+
+build: web/node_modules
 	go build ./...
 	cd web && npm run build
 
@@ -25,7 +30,7 @@ test-go:
 	go vet ./...
 	go test -race ./...
 
-test-web:
+test-web: web/node_modules
 	cd web && npm test && npm run typecheck
 
 # End-to-end tests start their own Temporal dev server (needs the temporal CLI).
