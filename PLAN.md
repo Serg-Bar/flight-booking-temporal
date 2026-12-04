@@ -275,7 +275,7 @@ This milestone does not add implementation scope.
 - **Timeouts are reported as "outcome unknown".** A seat change or payment that gets no answer in 15 s returns 504 `timeout` (it used to surface as 500). The web app shows a neutral notice and reads the order status until it settles. Reads with no worker return 503 in both forms the server uses.
 - **`version` on seat changes.** A delayed seat request based on an older version is refused, so it cannot undo a newer selection or restart the timer.
 - **Failed and expired orders report no seats.**
-- **Worker poller setting.** Under a burst of Updates the SDK's default workflow-task pollers could leave a flight workflow's task unpolled for over a minute. The worker now uses separate pollers for its normal and sticky queues (`internal/app`). A minimal reproduction is in `e2e/repro`.
+- **Worker poller setting.** Under a burst of Updates the SDK's default workflow-task pollers could leave a flight workflow's task unpolled for over a minute. The worker now uses separate pollers for its normal and sticky queues (`internal/app`). A minimal reproduction is in `e2e/repro`, and the investigation is in `docs/debugging.md`.
 - **Tests added:** requests queued behind a seat change, a late seat change, a failed charge, the SDK's real timeout and "no poller" errors, a payment that times out with the worker stopped, and a strict seat-race test that fails if any request goes unanswered.
 - **`make test` and `make build` install frontend dependencies** on a fresh clone.
 
