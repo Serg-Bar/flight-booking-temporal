@@ -12,8 +12,11 @@ export const isTerminal = (status?: OrderStatus) => !!status && TERMINAL.include
  * - Pending or seats held: every 5 s. Only the user's own actions or expiry
  *   change the order, and expiry is handled by a refetch scheduled for it.
  * - Terminal: never; the order can no longer change.
+ * - A change was sent but not answered (awaitingOutcome): every second until
+ *   the order shows what happened to it.
  */
-export function orderPollInterval(status?: OrderStatus): number | false {
+export function orderPollInterval(status?: OrderStatus, awaitingOutcome = false): number | false {
+  if (awaitingOutcome && !isTerminal(status)) return 1000;
   switch (status) {
     case 'PAYMENT_PROCESSING':
       return 1000;

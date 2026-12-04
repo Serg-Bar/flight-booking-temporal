@@ -9,6 +9,11 @@ describe('orderPollInterval', () => {
     expect(orderPollInterval('PENDING')).toBe(5000);
     expect(orderPollInterval('SEATS_HELD')).toBe(5000);
   });
+  it('polls fast while a change has been sent but not answered', () => {
+    expect(orderPollInterval('SEATS_HELD', true)).toBe(1000);
+    expect(orderPollInterval('PENDING', true)).toBe(1000);
+    expect(orderPollInterval('CONFIRMED', true)).toBe(false);
+  });
   it('stops at terminal statuses', () => {
     for (const s of ['CONFIRMED', 'FAILED', 'EXPIRED'] as const) {
       expect(orderPollInterval(s)).toBe(false);

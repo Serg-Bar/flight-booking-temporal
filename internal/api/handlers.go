@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -126,6 +127,10 @@ func (h *Handler) setSeats(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Seats []string `json:"seats"`
+		// Version is the order version the client last saw (0 for a new order).
+		// A request based on an older version is rejected, so a delayed or
+		// repeated request cannot overwrite a newer selection.
+		Version int64 `json:"version"`
 	}
 	if !h.decode(w, r, &req) {
 		return
@@ -141,7 +146,7 @@ func (h *Handler) setSeats(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), updateTimeout)
 	defer cancel()
-	snap, err = h.svc.SetSeats(ctx, id, req.Seats)
+	snap, err = h.svc.SetSeats(ctx, id, req.Seats, req.Version)
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -180,7 +185,7 @@ func validateSeats(flightID string, seats []string) error {
 		return ErrNotFound
 	}
 	if len(seats) == 0 || len(seats) > order.MaxSeatsPerOrder {
-		return &InputError{Msg: "select between 1 and 6 seats"}
+		return &InputError{Msg: fmt.Sprintf("select between 1 and %d seats", order.MaxSeatsPerOrder)}
 	}
 	sorted := slices.Clone(seats)
 	sort.Strings(sorted)
@@ -238,8 +243,9 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 		status, body.Error.Code, body.Error.Message = http.StatusConflict, "invalid_state", state.Msg
 	case errors.As(err, &input):
 		status, body.Error.Code, body.Error.Message = http.StatusUnprocessableEntity, "invalid_input", input.Msg
-	case errors.Is(err, context.DeadlineExceeded):
-		status, body.Error.Code, body.Error.Message = http.StatusGatewayTimeout, "timeout", "the request timed out; check the order status"
+	case errors.Is(err, ErrTimeout):
+		// Not a failure: the change may still be applied. The client must read the order.
+		status, body.Error.Code, body.Error.Message = http.StatusGatewayTimeout, "timeout", "the request timed out and may still be applied; check the order status"
 	default:
 		h.log.Error("request failed", "error", err)
 		body.Error.Code, body.Error.Message = "internal", "internal error"

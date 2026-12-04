@@ -26,6 +26,7 @@ type fakeService struct {
 	err        error // returned by SetSeats and SubmitPayment
 	getErr     error // returned by GetOrder
 	gotSeats   []string
+	gotVersion int64
 	paymentHit bool
 }
 
@@ -41,8 +42,9 @@ func (f *fakeService) GetOrder(_ context.Context, id string) (order.Snapshot, er
 	}
 	return f.order, f.getErr
 }
-func (f *fakeService) SetSeats(_ context.Context, _ string, seats []string) (order.Snapshot, error) {
+func (f *fakeService) SetSeats(_ context.Context, _ string, seats []string, version int64) (order.Snapshot, error) {
 	f.gotSeats = seats
+	f.gotVersion = version
 	return f.order, f.err
 }
 func (f *fakeService) SubmitPayment(context.Context, string, string) (order.Snapshot, error) {
@@ -147,9 +149,10 @@ func TestSetSeatsValidation(t *testing.T) {
 
 func TestSetSeatsErrorMapping(t *testing.T) {
 	f := newFake()
-	code, _ := do(t, f, "PUT", "/api/orders/"+testOrderID+"/seats", `{"seats":["1A","2B"]}`)
+	code, _ := do(t, f, "PUT", "/api/orders/"+testOrderID+"/seats", `{"seats":["1A","2B"],"version":3}`)
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, []string{"1A", "2B"}, f.gotSeats)
+	assert.Equal(t, int64(3), f.gotVersion, "the version the client saw reaches the workflow")
 
 	f.err = &ConflictError{Seats: []string{"2B"}}
 	code, out := do(t, f, "PUT", "/api/orders/"+testOrderID+"/seats", `{"seats":["2B"]}`)
@@ -162,9 +165,17 @@ func TestSetSeatsErrorMapping(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, code)
 	assert.Equal(t, "invalid_state", errCode(out))
 
-	f.err = context.DeadlineExceeded
-	code, _ = do(t, f, "PUT", "/api/orders/"+testOrderID+"/seats", `{"seats":["2B"]}`)
+	// What the real service returns for a timed-out update is covered by
+	// TestTranslate; this checks how the handler presents it.
+	f.err = ErrTimeout
+	code, out = do(t, f, "PUT", "/api/orders/"+testOrderID+"/seats", `{"seats":["2B"]}`)
 	assert.Equal(t, http.StatusGatewayTimeout, code)
+	assert.Equal(t, "timeout", errCode(out))
+
+	f.err = ErrUnavailable
+	code, out = do(t, f, "PUT", "/api/orders/"+testOrderID+"/seats", `{"seats":["2B"]}`)
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.Equal(t, "unavailable", errCode(out))
 }
 
 func TestSubmitPayment(t *testing.T) {
@@ -180,4 +191,11 @@ func TestSubmitPayment(t *testing.T) {
 	code, out := do(t, f, "POST", "/api/orders/"+testOrderID+"/payment", `{"code":"12345"}`)
 	assert.Equal(t, http.StatusConflict, code)
 	assert.Equal(t, "payment is already being processed", out["error"].(map[string]any)["message"])
+
+	// A payment that timed out is not reported as failed: its outcome is unknown.
+	f.err = ErrTimeout
+	code, out = do(t, f, "POST", "/api/orders/"+testOrderID+"/payment", `{"code":"12345"}`)
+	assert.Equal(t, http.StatusGatewayTimeout, code)
+	assert.Equal(t, "timeout", errCode(out))
+	assert.Contains(t, out["error"].(map[string]any)["message"], "may still be applied")
 }

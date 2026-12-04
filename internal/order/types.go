@@ -60,10 +60,13 @@ type Input struct {
 
 // Snapshot is the order as the user sees it. It never contains the payment code.
 type Snapshot struct {
-	OrderID          string     `json:"orderId"`
-	FlightID         string     `json:"flightId"`
-	Status           Status     `json:"status"`
-	Seats            []string   `json:"seats"`
+	OrderID  string   `json:"orderId"`
+	FlightID string   `json:"flightId"`
+	Status   Status   `json:"status"`
+	Seats    []string `json:"seats"` // seats the order holds or has booked; empty once released
+	// Version counts applied seat changes. A seat change must name the version
+	// it was based on, so a delayed or repeated request cannot undo a newer one.
+	Version          int64      `json:"version"`
 	ExpiresAt        *time.Time `json:"expiresAt,omitempty"` // set only while seats are held
 	FailureReason    string     `json:"failureReason,omitempty"`
 	ConfirmationCode string     `json:"confirmationCode,omitempty"`

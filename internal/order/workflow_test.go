@@ -96,8 +96,13 @@ func (h *harness) at(offset time.Duration, fn func()) {
 	h.env.RegisterDelayedCallback(fn, offset)
 }
 
+// setSeats sends a seat change based on the given order version.
+func (h *harness) setSeats(res *Snapshot, err *error, version int64, seats ...string) {
+	h.update(UpdateSetSeats, res, err, seats, version)
+}
+
 // update sends an update and records its outcome in *res and *err.
-func (h *harness) update(name string, res *Snapshot, err *error, arg any) {
+func (h *harness) update(name string, res *Snapshot, err *error, args ...any) {
 	h.env.UpdateWorkflow(name, "", &testsuite.TestUpdateCallback{
 		OnAccept: func() {},
 		OnReject: func(e error) { *err = e },
@@ -107,7 +112,7 @@ func (h *harness) update(name string, res *Snapshot, err *error, arg any) {
 				*res = s
 			}
 		},
-	}, arg)
+	}, args...)
 }
 
 func (h *harness) query() Snapshot {
@@ -140,7 +145,7 @@ func TestHappyPath(t *testing.T) {
 	var seatsRes, payRes Snapshot
 	var seatsErr, payErr error
 
-	h.at(time.Minute, func() { h.update(UpdateSetSeats, &seatsRes, &seatsErr, []string{"1B", "1A"}) })
+	h.at(time.Minute, func() { h.setSeats(&seatsRes, &seatsErr, 0, "1B", "1A") })
 	h.at(2*time.Minute, func() { h.update(UpdateSubmitPayment, &payRes, &payErr, "12345") })
 
 	final := h.run()
@@ -164,7 +169,7 @@ func TestTimerStartsAtFirstSeatSelection(t *testing.T) {
 	var err error
 	var before Snapshot
 
-	h.at(10*time.Minute, func() { h.update(UpdateSetSeats, &res, &err, []string{"1A"}) })
+	h.at(10*time.Minute, func() { h.setSeats(&res, &err, 0, "1A") })
 	// The 15-minute hold runs from the selection at 10m, so the order lives past 15m.
 	h.at(24*time.Minute+59*time.Second, func() { before = h.query() })
 
@@ -177,6 +182,7 @@ func TestTimerStartsAtFirstSeatSelection(t *testing.T) {
 	assert.Equal(t, StatusExpired, final.Status)
 	assert.WithinDuration(t, start.Add(25*time.Minute), h.env.Now(), 0, "expires 15 minutes after the selection")
 	assert.Empty(t, h.inv.seatsOf(orderID), "expired order must release its seats")
+	assert.Empty(t, final.Seats, "an expired order no longer reports the seats it gave back")
 }
 
 func TestOrderWithoutSeatsExpires(t *testing.T) {
@@ -194,9 +200,9 @@ func TestSeatChangeRestartsTimerButSameSeatsDoNot(t *testing.T) {
 	var r1, r2, r3 Snapshot
 	var e1, e2, e3 error
 
-	h.at(1*time.Minute, func() { h.update(UpdateSetSeats, &r1, &e1, []string{"1A"}) })
-	h.at(10*time.Minute, func() { h.update(UpdateSetSeats, &r2, &e2, []string{"1B"}) })
-	h.at(20*time.Minute, func() { h.update(UpdateSetSeats, &r3, &e3, []string{"1B"}) })
+	h.at(1*time.Minute, func() { h.setSeats(&r1, &e1, 0, "1A") })
+	h.at(10*time.Minute, func() { h.setSeats(&r2, &e2, 1, "1B") })
+	h.at(20*time.Minute, func() { h.setSeats(&r3, &e3, 2, "1B") })
 
 	final := h.run()
 
@@ -218,8 +224,8 @@ func TestSeatConflictKeepsPreviousSelection(t *testing.T) {
 	var r1, r2 Snapshot
 	var e1, e2 error
 	var during Snapshot
-	h.at(time.Minute, func() { h.update(UpdateSetSeats, &r1, &e1, []string{"1A"}) })
-	h.at(2*time.Minute, func() { h.update(UpdateSetSeats, &r2, &e2, []string{"1B", "2A"}) })
+	h.at(time.Minute, func() { h.setSeats(&r1, &e1, 0, "1A") })
+	h.at(2*time.Minute, func() { h.setSeats(&r2, &e2, 1, "1B", "2A") })
 	h.at(3*time.Minute, func() { during = h.query() })
 
 	h.run()
@@ -244,7 +250,7 @@ func TestPaymentFailsAfterThreeAttempts(t *testing.T) {
 
 	var r Snapshot
 	var e error
-	h.at(time.Minute, func() { h.update(UpdateSetSeats, &r, &e, []string{"1A"}) })
+	h.at(time.Minute, func() { h.setSeats(&r, &e, 0, "1A") })
 	h.at(2*time.Minute, func() { h.update(UpdateSubmitPayment, &r, &e, "12345") })
 
 	final := h.run()
@@ -253,6 +259,7 @@ func TestPaymentFailsAfterThreeAttempts(t *testing.T) {
 	assert.Equal(t, StatusFailed, final.Status)
 	assert.Contains(t, final.FailureReason, "after 3 attempts")
 	assert.Empty(t, h.inv.seatsOf(orderID), "failed order must release its seats")
+	assert.Empty(t, final.Seats, "a failed order no longer reports the seats it gave back")
 	assert.Equal(t, 0, h.gateway.ChargesCreated())
 }
 
@@ -265,7 +272,7 @@ func TestPaymentSucceedsOnRetry(t *testing.T) {
 
 	var r Snapshot
 	var e error
-	h.at(time.Minute, func() { h.update(UpdateSetSeats, &r, &e, []string{"1A"}) })
+	h.at(time.Minute, func() { h.setSeats(&r, &e, 0, "1A") })
 	h.at(2*time.Minute, func() { h.update(UpdateSubmitPayment, &r, &e, "12345") })
 
 	final := h.run()
@@ -279,7 +286,7 @@ func TestAlwaysFailCodeFailsTheOrder(t *testing.T) {
 	h := newHarness(t) // real gateway, configured to fail "00000"
 	var r Snapshot
 	var e error
-	h.at(time.Minute, func() { h.update(UpdateSetSeats, &r, &e, []string{"1A"}) })
+	h.at(time.Minute, func() { h.setSeats(&r, &e, 0, "1A") })
 	h.at(2*time.Minute, func() { h.update(UpdateSubmitPayment, &r, &e, "00000") })
 
 	final := h.run()
@@ -297,8 +304,8 @@ func TestTimerFiresWhileSeatChangeInFlight(t *testing.T) {
 		var r1, r2 Snapshot
 		var e1, e2 error
 		var mid Snapshot
-		h.at(1*time.Minute, func() { h.update(UpdateSetSeats, &r1, &e1, []string{"1A"}) })                 // deadline 16m
-		h.at(15*time.Minute+50*time.Second, func() { h.update(UpdateSetSeats, &r2, &e2, []string{"1B"}) }) // completes 17m50s
+		h.at(1*time.Minute, func() { h.setSeats(&r1, &e1, 0, "1A") })                 // deadline 16m
+		h.at(15*time.Minute+50*time.Second, func() { h.setSeats(&r2, &e2, 1, "1B") }) // completes 17m50s
 		h.at(20*time.Minute, func() { mid = h.query() })
 
 		final := h.run()
@@ -317,8 +324,8 @@ func TestTimerFiresWhileSeatChangeInFlight(t *testing.T) {
 
 		var r1, r2 Snapshot
 		var e1, e2 error
-		h.at(1*time.Minute, func() { h.update(UpdateSetSeats, &r1, &e1, []string{"1A"}) })
-		h.at(15*time.Minute+50*time.Second, func() { h.update(UpdateSetSeats, &r2, &e2, []string{"2A"}) })
+		h.at(1*time.Minute, func() { h.setSeats(&r1, &e1, 0, "1A") })
+		h.at(15*time.Minute+50*time.Second, func() { h.setSeats(&r2, &e2, 1, "2A") })
 
 		final := h.run()
 
@@ -336,11 +343,11 @@ func TestNoSeatChangeOrSecondPaymentDuringPayment(t *testing.T) {
 
 	var r1, r2, r3, r4 Snapshot
 	var e1, e2, e3, e4 error
-	h.at(time.Minute, func() { h.update(UpdateSetSeats, &r1, &e1, []string{"1A"}) })
+	h.at(time.Minute, func() { h.setSeats(&r1, &e1, 0, "1A") })
 	h.at(2*time.Minute, func() { h.update(UpdateSubmitPayment, &r2, &e2, "12345") })
 	h.at(2*time.Minute+time.Second, func() {
 		h.update(UpdateSubmitPayment, &r3, &e3, "12345") // double-click
-		h.update(UpdateSetSeats, &r4, &e4, []string{"1B"})
+		h.setSeats(&r4, &e4, 1, "1B")
 	})
 
 	final := h.run()
@@ -353,14 +360,124 @@ func TestNoSeatChangeOrSecondPaymentDuringPayment(t *testing.T) {
 	assert.Equal(t, 1, h.gateway.ChargesCreated())
 }
 
+// A payment, a seat change and a second payment arrive while an earlier seat
+// change is still waiting on the inventory. All three pass validation, because
+// the order still holds seats, and then wait for the mutex. Only the re-check
+// under the mutex can stop the seat change or the second payment once a payment
+// has been accepted. The in-flight change ends in a conflict, so the order's
+// version does not move and the queued seat change is not stale.
+func TestRequestsQueuedBehindSeatChange(t *testing.T) {
+	h := newHarness(t, slowCommand{seq: 2, d: 30 * time.Second})
+	h.inv.ledger.Apply(inventory.Command{OrderID: "other", Seq: 1, Kind: inventory.CmdHold, Seats: []string{"2A"}})
+
+	var r Snapshot
+	var first, inFlight, pay1, change, pay2 error
+	h.at(time.Minute, func() { h.setSeats(&r, &first, 0, "1A") })
+	h.at(2*time.Minute, func() { h.setSeats(&r, &inFlight, 1, "2A") }) // holds the mutex for 30 s
+	h.at(2*time.Minute+5*time.Second, func() {
+		h.update(UpdateSubmitPayment, &r, &pay1, "12345")
+		h.setSeats(&r, &change, 1, "1C")
+		h.update(UpdateSubmitPayment, &r, &pay2, "12345")
+	})
+
+	final := h.run()
+
+	require.NoError(t, first)
+	assert.Equal(t, ErrSeatConflict, errType(inFlight))
+
+	// The mutex does not promise an order among waiters, so assert what must
+	// hold in every order: one payment, and no seat change after it.
+	accepted := 0
+	for _, e := range []error{pay1, pay2} {
+		if e == nil {
+			accepted++
+		} else {
+			assert.Equal(t, ErrInvalidState, errType(e))
+		}
+	}
+	assert.Equal(t, 1, accepted, "exactly one payment is accepted")
+	assert.Equal(t, StatusConfirmed, final.Status)
+	assert.Equal(t, 1, h.gateway.ChargesCreated())
+
+	if change == nil {
+		assert.Equal(t, []string{"1C"}, final.Seats, "the change won the mutex before any payment")
+	} else {
+		assert.Equal(t, ErrInvalidState, errType(change))
+		assert.Equal(t, []string{"1A"}, final.Seats)
+	}
+	booked := map[string]inventory.SeatStatus{}
+	for _, id := range final.Seats {
+		booked[id] = inventory.SeatBooked
+	}
+	assert.Equal(t, booked, h.inv.seatsOf(orderID), "the inventory books exactly the seats the order reports")
+}
+
+// A request that was issued first but arrives last (a delayed or retried HTTP
+// request) must not undo the newer selection or restart its timer.
+func TestStaleSeatChangeCannotOverwriteNewerSelection(t *testing.T) {
+	h := newHarness(t)
+	var r1, r2, late, repeat, after Snapshot
+	var e1, e2, lateErr, repeatErr error
+	var heldAfter map[string]inventory.SeatStatus
+
+	h.at(1*time.Minute, func() { h.setSeats(&r1, &e1, 0, "1A") })
+	h.at(2*time.Minute, func() { h.setSeats(&r2, &e2, 1, "1B") })             // the newer selection
+	h.at(10*time.Minute, func() { h.setSeats(&late, &lateErr, 0, "1A") })     // a delayed copy of the first request
+	h.at(11*time.Minute, func() { h.setSeats(&repeat, &repeatErr, 1, "1B") }) // a repeat of the request already applied
+	h.at(12*time.Minute, func() {
+		after = h.query()
+		heldAfter = h.inv.seatsOf(orderID)
+	})
+
+	h.run()
+
+	require.NoError(t, e1)
+	require.NoError(t, e2)
+	assert.Equal(t, int64(1), r1.Version)
+	assert.Equal(t, int64(2), r2.Version)
+
+	assert.Equal(t, ErrInvalidState, errType(lateErr), "a request based on an older version is rejected")
+	require.NoError(t, repeatErr, "repeating the applied selection is a harmless no-op")
+
+	assert.Equal(t, []string{"1B"}, after.Seats)
+	assert.Equal(t, int64(2), after.Version)
+	assert.WithinDuration(t, start.Add(17*time.Minute), *after.ExpiresAt, 0, "neither late request restarts the timer")
+	assert.Equal(t, map[string]inventory.SeatStatus{"1B": inventory.SeatHeld}, heldAfter)
+	assert.Len(t, h.inv.commands, 3, "hold, hold, release: the late requests send nothing")
+}
+
+// The simulated gateway never fails a charge, so the failed-charge path is
+// exercised with a mock: the order must fail and give its seats back.
+func TestChargeFailureReleasesSeats(t *testing.T) {
+	h := newHarness(t)
+	var a *Activities
+	h.env.OnActivity(a.ChargePayment, mock.Anything, mock.Anything).
+		Return("", temporal.NewNonRetryableApplicationError("gateway unavailable", "ChargeFailed", nil))
+
+	var r Snapshot
+	var e error
+	h.at(time.Minute, func() { h.setSeats(&r, &e, 0, "1A") })
+	h.at(2*time.Minute, func() { h.update(UpdateSubmitPayment, &r, &e, "12345") })
+
+	final := h.run()
+
+	assert.Equal(t, StatusFailed, final.Status)
+	assert.Contains(t, final.FailureReason, "could not be charged")
+	assert.Empty(t, final.Seats)
+	assert.Empty(t, h.inv.seatsOf(orderID), "a failed charge must release the seats")
+	for _, c := range h.inv.commands {
+		assert.NotEqual(t, inventory.CmdBook, c.Kind, "nothing may be booked without a charge")
+	}
+}
+
 func TestPaymentRejectedBeforeSeatsOrWithBadCode(t *testing.T) {
 	h := newHarness(t)
 	var r Snapshot
 	var early, bad, empty error
 	h.at(time.Minute, func() { h.update(UpdateSubmitPayment, &r, &early, "12345") })
-	h.at(2*time.Minute, func() { h.update(UpdateSetSeats, &r, new(error), []string{"1A"}) })
+	h.at(2*time.Minute, func() { h.setSeats(&r, new(error), 0, "1A") })
 	h.at(3*time.Minute, func() { h.update(UpdateSubmitPayment, &r, &bad, "12a45") })
-	h.at(4*time.Minute, func() { h.update(UpdateSetSeats, &r, &empty, []string{}) })
+	h.at(4*time.Minute, func() { h.setSeats(&r, &empty, 1) })
 
 	final := h.run()
 

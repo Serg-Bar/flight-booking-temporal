@@ -98,6 +98,7 @@ type orderJSON struct {
 	OrderID          string     `json:"orderId"`
 	Status           string     `json:"status"`
 	Seats            []string   `json:"seats"`
+	Version          int64      `json:"version"`
 	ExpiresAt        *time.Time `json:"expiresAt"`
 	FailureReason    string     `json:"failureReason"`
 	ConfirmationCode string     `json:"confirmationCode"`
@@ -151,9 +152,10 @@ func seatStatus(t *testing.T, flightID, seat string) inventory.Seat {
 func TestHappyPathThroughHTTP(t *testing.T) {
 	id := createOrder(t, "FB101")
 
-	code, o := call(t, "PUT", "/api/orders/"+id+"/seats", map[string]any{"seats": []string{"1A", "1B"}})
+	code, o := call(t, "PUT", "/api/orders/"+id+"/seats", map[string]any{"seats": []string{"1A", "1B"}, "version": 0})
 	require.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "SEATS_HELD", o.Status)
+	assert.Equal(t, int64(1), o.Version)
 	require.NotNil(t, o.ExpiresAt)
 	assert.WithinDuration(t, time.Now().Add(15*time.Minute), *o.ExpiresAt, 30*time.Second)
 
@@ -172,9 +174,43 @@ func TestHappyPathThroughHTTP(t *testing.T) {
 	assert.Equal(t, inventory.Seat{Status: inventory.SeatBooked, OrderID: id}, seatStatus(t, "FB101", "1A"))
 
 	// The order is closed: further changes are refused, but its status is readable.
-	code, o = call(t, "PUT", "/api/orders/"+id+"/seats", map[string]any{"seats": []string{"2A"}})
+	code, o = call(t, "PUT", "/api/orders/"+id+"/seats", map[string]any{"seats": []string{"2A"}, "version": 1})
 	assert.Equal(t, http.StatusConflict, code)
 	assert.Equal(t, "invalid_state", o.Error.Code)
+}
+
+// A seat change names the order version it was based on. A request that
+// arrives late, after a newer change, is refused and changes nothing.
+func TestLateSeatChangeIsRefused(t *testing.T) {
+	id := createOrder(t, "FB101")
+	put := func(version int64, seats ...string) (int, orderJSON) {
+		return call(t, "PUT", "/api/orders/"+id+"/seats", map[string]any{"seats": seats, "version": version})
+	}
+
+	code, first := put(0, "4A")
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, int64(1), first.Version)
+	code, second := put(first.Version, "4B")
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, int64(2), second.Version)
+
+	// A copy of the first request arrives after the second one was applied.
+	code, late := put(0, "4A")
+	assert.Equal(t, http.StatusConflict, code)
+	assert.Equal(t, "invalid_state", late.Error.Code)
+
+	// A repeat of the request that was applied is harmless.
+	code, repeat := put(first.Version, "4B")
+	assert.Equal(t, http.StatusOK, code)
+
+	_, now := call(t, "GET", "/api/orders/"+id, nil)
+	assert.Equal(t, []string{"4B"}, now.Seats, "the newer selection stands")
+	assert.Equal(t, second.Version, now.Version)
+	assert.Equal(t, second.Version, repeat.Version)
+	require.NotNil(t, now.ExpiresAt)
+	assert.Equal(t, *second.ExpiresAt, *now.ExpiresAt, "the hold timer was not restarted")
+	assert.Equal(t, inventory.SeatAvailable, seatStatus(t, "FB101", "4A").Status)
+	assert.Equal(t, inventory.Seat{Status: inventory.SeatHeld, OrderID: id}, seatStatus(t, "FB101", "4B"))
 }
 
 func TestFailedPaymentReleasesSeats(t *testing.T) {
@@ -189,11 +225,21 @@ func TestFailedPaymentReleasesSeats(t *testing.T) {
 	final := waitForTerminal(t, id, 30*time.Second)
 	assert.Equal(t, "FAILED", final.Status)
 	assert.Contains(t, final.FailureReason, "3 attempts")
+	assert.Empty(t, final.Seats, "a failed order no longer lists the seats it gave back")
 	assert.Equal(t, inventory.SeatAvailable, seatStatus(t, "FB101", "3C").Status)
 }
 
-// Many orders race for one seat. Exactly one may win. The flight workflow
-// continues-as-new several times during the race (budget of 5 commands).
+// Many orders race for one seat. Exactly one may win, and the flight workflow
+// hands its state over to a new run at least once on the way (budget of 5).
+//
+// Every request must get a definite answer: 200 for the winner, 409 for the
+// rest. A request that ends at the API's 15-second limit (504) fails the test:
+// that was the symptom of the worker stall described in the README ("Stall
+// under a burst of requests"), which the worker's poller setting removes. The
+// state is still checked after such a failure, so the log shows whether the
+// invariants held.
+//
+// The seats are fixed, so this test cannot run twice against one server.
 func TestSeatRace(t *testing.T) {
 	const racers = 20
 	ids := make([]string, racers)
@@ -201,7 +247,7 @@ func TestSeatRace(t *testing.T) {
 		ids[i] = createOrder(t, "FB202")
 	}
 
-	var ok, conflict atomic.Int32
+	var ok, conflict, unknown atomic.Int32
 	took := make([]time.Duration, racers)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -218,6 +264,9 @@ func TestSeatRace(t *testing.T) {
 				ok.Add(1)
 			case code == http.StatusConflict && o.Error.Code == "seat_conflict":
 				conflict.Add(1)
+			case code == http.StatusGatewayTimeout && o.Error.Code == "timeout",
+				code == http.StatusServiceUnavailable && o.Error.Code == "unavailable":
+				unknown.Add(1) // no answer in time: the outcome is not known yet
 			default:
 				t.Errorf("unexpected response %d %+v", code, o.Error)
 			}
@@ -227,30 +276,112 @@ func TestSeatRace(t *testing.T) {
 	wg.Wait()
 	t.Logf("slowest seat request during the race: %s", slices.Max(took))
 
-	assert.Equal(t, int32(1), ok.Load(), "exactly one order may hold the seats")
+	if n := unknown.Load(); n > 0 {
+		t.Errorf("STALL: %d of %d seat requests got no answer within the API's limit", n, racers)
+	}
+	assert.Equal(t, int32(1), ok.Load(), "exactly one order may be told it holds the seats")
 	assert.Equal(t, int32(racers-1), conflict.Load())
 
-	// The winner is the only holder, and every loser still holds nothing.
-	winner := seatStatus(t, "FB202", "7C").OrderID
-	assert.Contains(t, ids, winner)
-	assert.Equal(t, winner, seatStatus(t, "FB202", "7D").OrderID)
+	// Exactly one order holds both seats. The waits below only matter after a
+	// stall, when delayed requests are still being applied.
+	ctx := context.Background()
+	var winner string
+	require.Eventually(t, func() bool {
+		seats, err := inventory.SeatMap(ctx, temporalClient, "FB202")
+		if err != nil {
+			return false
+		}
+		winner = seats["7C"].OrderID
+		return seats["7C"].Status == inventory.SeatHeld && seats["7D"] == seats["7C"]
+	}, time.Minute, 250*time.Millisecond, "one order must end up holding both seats")
+	require.Contains(t, ids, winner)
+
+	// Wait until no order is still talking to the flight, so what follows is final.
+	require.Eventually(t, func() bool {
+		for _, id := range ids {
+			d, err := temporalClient.DescribeWorkflowExecution(ctx, order.WorkflowID(id), "")
+			if err != nil || len(d.PendingActivities) > 0 {
+				return false
+			}
+		}
+		return true
+	}, time.Minute, 250*time.Millisecond, "every seat request must finish")
+
+	// The winner is the only holder, and every loser holds nothing.
+	assert.Equal(t, inventory.Seat{Status: inventory.SeatHeld, OrderID: winner}, seatStatus(t, "FB202", "7C"))
+	assert.Equal(t, inventory.Seat{Status: inventory.SeatHeld, OrderID: winner}, seatStatus(t, "FB202", "7D"))
 	for _, id := range ids {
-		_, o := call(t, "GET", "/api/orders/"+id, nil)
+		code, o := call(t, "GET", "/api/orders/"+id, nil)
+		require.Equal(t, http.StatusOK, code)
 		if id == winner {
 			assert.Equal(t, "SEATS_HELD", o.Status)
+			assert.Equal(t, []string{"7C", "7D"}, o.Seats)
 		} else {
 			assert.Equal(t, "PENDING", o.Status)
 			assert.Empty(t, o.Seats)
 		}
 	}
 
-	// The flight workflow handed its state over between runs during the race.
+	// The flight workflow handed its state over to a new run during the race.
+	// One workflow task can deliver several commands and the budget is checked
+	// after all of them, so the number of runs varies; one hand-over is certain.
 	assert.Eventually(t, func() bool {
-		res, err := temporalClient.ListWorkflow(context.Background(), &workflowservice.ListWorkflowExecutionsRequest{
+		res, err := temporalClient.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
 			Query: "WorkflowId = '" + inventory.WorkflowID("FB202") + "'",
 		})
-		return err == nil && len(res.Executions) >= 4
-	}, 10*time.Second, 250*time.Millisecond, "20 commands with a budget of 5 should produce several runs")
+		return err == nil && len(res.Executions) >= 2
+	}, 10*time.Second, 250*time.Millisecond, "20 commands with a budget of 5 must hand over at least once")
+}
+
+// A payment whose answer does not arrive in time is not a failed payment: the
+// outcome is unknown and Temporal may still apply it. The caller gets
+// api.ErrTimeout (HTTP 504), reads the order status, and pays again only if the
+// status says the payment was not taken. Either way the order is charged once.
+func TestTimedOutPaymentIsSettledByReadingStatus(t *testing.T) {
+	const queue = "e2e-stopped"
+	gw := payment.NewGateway(0, "", 0, 1)
+	svc := &api.TemporalService{Client: temporalClient, TaskQueue: queue, HoldDuration: 15 * time.Minute}
+	ctx := context.Background()
+
+	w := app.NewWorker(temporalClient, queue, gw)
+	require.NoError(t, w.Start())
+	o, err := svc.CreateOrder(ctx, "FB303")
+	require.NoError(t, err)
+	_, err = svc.SetSeats(ctx, o.OrderID, []string{"2A"}, 0)
+	require.NoError(t, err)
+	w.Stop() // nothing can answer for this order now
+
+	short, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err = svc.SubmitPayment(short, o.OrderID, "12345")
+	cancel()
+	require.ErrorIs(t, err, api.ErrTimeout, "a timed-out payment must be reported as a timeout, not as a failure")
+
+	w = app.NewWorker(temporalClient, queue, gw)
+	require.NoError(t, w.Start())
+	defer w.Stop()
+
+	// Read the status; if the payment was not taken, submit it again.
+	var snap order.Snapshot
+	require.Eventually(t, func() bool {
+		snap, err = svc.GetOrder(ctx, o.OrderID)
+		return err == nil
+	}, 30*time.Second, 250*time.Millisecond)
+	t.Logf("status after the timed-out payment: %s", snap.Status)
+	if snap.Status == order.StatusSeatsHeld {
+		_, err = svc.SubmitPayment(ctx, o.OrderID, "12345")
+		var state *api.StateError // the first submission was applied in the meantime
+		if err != nil {
+			require.ErrorAs(t, err, &state)
+		}
+	}
+
+	require.Eventually(t, func() bool {
+		snap, err = svc.GetOrder(ctx, o.OrderID)
+		return err == nil && snap.Status.Terminal()
+	}, 30*time.Second, 250*time.Millisecond)
+	assert.Equal(t, order.StatusConfirmed, snap.Status)
+	assert.Equal(t, 1, gw.ChargesCreated(), "charged exactly once")
+	assert.Equal(t, inventory.Seat{Status: inventory.SeatBooked, OrderID: o.OrderID}, seatStatus(t, "FB303", "2A"))
 }
 
 // The 10-second limit applies to each attempt, and a timed-out attempt counts
@@ -282,7 +413,7 @@ func TestPaymentAttemptTimeout(t *testing.T) {
 	ctx := context.Background()
 	o, err := svc.CreateOrder(ctx, "FB303")
 	require.NoError(t, err)
-	_, err = svc.SetSeats(ctx, o.OrderID, []string{"8D"})
+	_, err = svc.SetSeats(ctx, o.OrderID, []string{"8D"}, 0)
 	require.NoError(t, err)
 
 	began := time.Now()

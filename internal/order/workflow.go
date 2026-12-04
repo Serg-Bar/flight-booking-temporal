@@ -52,6 +52,7 @@ type order struct {
 	in            Input
 	status        Status
 	seats         []string
+	version       int64     // number of applied seat changes
 	deadline      time.Time // hold expiry; before any seats, the idle expiry
 	code          string
 	seq           int64 // last inventory command sequence number
@@ -80,8 +81,8 @@ func OrderWorkflow(ctx workflow.Context, in Input) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	if err := workflow.SetUpdateHandlerWithOptions(ctx, UpdateSetSeats, o.setSeats,
-		workflow.UpdateHandlerOptions{Validator: func(ctx workflow.Context, seats []string) error {
-			return o.checkSeatChange(ctx, normalizeSeats(seats))
+		workflow.UpdateHandlerOptions{Validator: func(ctx workflow.Context, seats []string, version int64) error {
+			return o.checkSeatChange(ctx, normalizeSeats(seats), version)
 		}}); err != nil {
 		return Snapshot{}, err
 	}
@@ -124,14 +125,15 @@ func OrderWorkflow(ctx workflow.Context, in Input) (Snapshot, error) {
 }
 
 // setSeats replaces the order's seats. A real change restarts the hold timer.
-func (o *order) setSeats(ctx workflow.Context, seats []string) (Snapshot, error) {
+// version is the order version the request was based on.
+func (o *order) setSeats(ctx workflow.Context, seats []string, version int64) (Snapshot, error) {
 	seats = normalizeSeats(seats)
 	if err := o.mu.Lock(ctx); err != nil {
 		return o.snapshot(), err
 	}
 	defer o.mu.Unlock()
 
-	if err := o.checkSeatChange(ctx, seats); err != nil {
+	if err := o.checkSeatChange(ctx, seats, version); err != nil {
 		return o.snapshot(), err
 	}
 	if slices.Equal(seats, o.seats) {
@@ -145,6 +147,7 @@ func (o *order) setSeats(ctx workflow.Context, seats []string) (Snapshot, error)
 	switch res.Outcome {
 	case inventory.OutcomeOK:
 		o.seats = seats
+		o.version++
 		o.status = StatusSeatsHeld
 		o.deadline = workflow.Now(ctx).Add(o.in.HoldDuration)
 		return o.snapshot(), nil
@@ -177,7 +180,7 @@ func (o *order) submitPayment(ctx workflow.Context, code string) (Snapshot, erro
 	return o.snapshot(), nil
 }
 
-func (o *order) checkSeatChange(ctx workflow.Context, seats []string) error {
+func (o *order) checkSeatChange(ctx workflow.Context, seats []string, version int64) error {
 	if o.status != StatusPending && o.status != StatusSeatsHeld {
 		return stateError("seats can no longer be changed: order is " + string(o.status))
 	}
@@ -187,6 +190,12 @@ func (o *order) checkSeatChange(ctx workflow.Context, seats []string) error {
 	if len(seats) == 0 || len(seats) > MaxSeatsPerOrder {
 		return temporal.NewNonRetryableApplicationError(
 			fmt.Sprintf("select between 1 and %d seats", MaxSeatsPerOrder), ErrInvalidSeats, nil)
+	}
+	// A request based on an older version arrived late (a delayed or retried
+	// request). Applying it would undo a newer selection and restart the timer.
+	// A repeat of the current selection is still accepted as a no-op.
+	if version != o.version && !slices.Equal(seats, o.seats) {
+		return stateError("the seat selection has changed since this request was made; refresh and try again")
 	}
 	return nil
 }
@@ -224,6 +233,7 @@ func (o *order) expireIfDue(ctx workflow.Context) error {
 		return nil
 	}
 	o.failureReason = fmt.Sprintf("Your seat reservation expired after %s and the seats were released.", o.in.HoldDuration)
+	o.seats = nil // the order no longer holds them
 	_, err := o.inventory(ctx, inventory.CmdRelease, nil)
 	return err
 }
@@ -278,6 +288,7 @@ func (o *order) pay(ctx workflow.Context) error {
 func (o *order) fail(ctx workflow.Context, reason string) error {
 	o.status = StatusFailed
 	o.failureReason = reason
+	o.seats = nil // the order no longer holds them
 	_, err := o.inventory(ctx, inventory.CmdRelease, nil)
 	return err
 }
@@ -299,6 +310,7 @@ func (o *order) snapshot() Snapshot {
 		FlightID:         o.in.FlightID,
 		Status:           o.status,
 		Seats:            slices.Clone(o.seats),
+		Version:          o.version,
 		FailureReason:    o.failureReason,
 		ConfirmationCode: o.confirmation,
 	}

@@ -6,12 +6,13 @@ import { orderPollInterval, remainingMs, seatPollInterval } from './polling';
 /**
  * The order, polled at a rate that depends on its status (see orderPollInterval).
  * Polling stops at a terminal status and pauses while the tab is hidden.
+ * awaitingOutcome speeds it up while a change has been sent but not answered.
  */
-export function useOrder(orderId: string) {
+export function useOrder(orderId: string, awaitingOutcome = false) {
   const query = useQuery({
     queryKey: ['order', orderId],
     queryFn: () => api.order(orderId),
-    refetchInterval: (q) => orderPollInterval(q.state.data?.status),
+    refetchInterval: (q) => orderPollInterval(q.state.data?.status, awaitingOutcome),
     retry: (count, err) => count < 3 && !(err instanceof ApiError && err.status === 404),
   });
 

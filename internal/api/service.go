@@ -22,6 +22,10 @@ var (
 	// ErrUnavailable means Temporal or the worker did not answer in time.
 	// Reads (queries) need a running worker.
 	ErrUnavailable = errors.New("temporarily unavailable")
+	// ErrTimeout means a change (seat selection or payment) was sent but not
+	// answered in time. Its outcome is unknown: Temporal may still apply it, so
+	// the caller must read the order status instead of assuming it failed.
+	ErrTimeout = errors.New("timed out; the outcome is unknown")
 )
 
 // ConflictError means some requested seats belong to other orders.
@@ -44,7 +48,9 @@ type Service interface {
 	SeatMap(ctx context.Context, flightID string) (map[string]inventory.Seat, error)
 	CreateOrder(ctx context.Context, flightID string) (order.Snapshot, error)
 	GetOrder(ctx context.Context, orderID string) (order.Snapshot, error)
-	SetSeats(ctx context.Context, orderID string, seats []string) (order.Snapshot, error)
+	// SetSeats replaces the selection. version is the order version the caller
+	// last saw; a request based on an older version is rejected as stale.
+	SetSeats(ctx context.Context, orderID string, seats []string, version int64) (order.Snapshot, error)
 	SubmitPayment(ctx context.Context, orderID, code string) (order.Snapshot, error)
 }
 
@@ -70,7 +76,7 @@ func (s *TemporalService) CreateOrder(ctx context.Context, flightID string) (ord
 		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
 	}, order.OrderWorkflow, in)
 	if err != nil {
-		return order.Snapshot{}, err
+		return order.Snapshot{}, translate(err)
 	}
 	return order.Snapshot{OrderID: in.OrderID, FlightID: flightID, Status: order.StatusPending, Seats: []string{}}, nil
 }
@@ -87,19 +93,19 @@ func (s *TemporalService) GetOrder(ctx context.Context, orderID string) (order.S
 	return snap, err
 }
 
-func (s *TemporalService) SetSeats(ctx context.Context, orderID string, seats []string) (order.Snapshot, error) {
-	return s.update(ctx, orderID, order.UpdateSetSeats, seats)
+func (s *TemporalService) SetSeats(ctx context.Context, orderID string, seats []string, version int64) (order.Snapshot, error) {
+	return s.update(ctx, orderID, order.UpdateSetSeats, seats, version)
 }
 
 func (s *TemporalService) SubmitPayment(ctx context.Context, orderID, code string) (order.Snapshot, error) {
 	return s.update(ctx, orderID, order.UpdateSubmitPayment, code)
 }
 
-func (s *TemporalService) update(ctx context.Context, orderID, name string, arg any) (order.Snapshot, error) {
+func (s *TemporalService) update(ctx context.Context, orderID, name string, args ...any) (order.Snapshot, error) {
 	handle, err := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 		WorkflowID:   order.WorkflowID(orderID),
 		UpdateName:   name,
-		Args:         []any{arg},
+		Args:         args,
 		WaitForStage: client.WorkflowUpdateStageCompleted,
 	})
 	if err == nil {
@@ -124,10 +130,13 @@ func (s *TemporalService) update(ctx context.Context, orderID, name string, arg 
 const readTimeout = 5 * time.Second
 
 // translateRead treats a query that got no answer as "temporarily unavailable".
+// Once the server knows the worker has gone it refuses queries outright with a
+// failed precondition ("no poller seen for task queue recently").
 func translateRead(err error) error {
 	var deadline *serviceerror.DeadlineExceeded
 	var unavailable *serviceerror.Unavailable
-	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &deadline) || errors.As(err, &unavailable) {
+	var noPoller *serviceerror.FailedPrecondition
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &deadline) || errors.As(err, &unavailable) || errors.As(err, &noPoller) {
 		return ErrUnavailable
 	}
 	return translate(err)
@@ -141,6 +150,17 @@ func translate(err error) error {
 	var notFound *serviceerror.NotFound
 	if errors.As(err, &notFound) {
 		return ErrNotFound
+	}
+	// An update that ran out of time is reported by the SDK with its own error
+	// type, which does not unwrap to context.DeadlineExceeded.
+	var updateTimeout *client.WorkflowUpdateServiceTimeoutOrCanceledError
+	var deadline *serviceerror.DeadlineExceeded
+	if errors.As(err, &updateTimeout) || errors.As(err, &deadline) || errors.Is(err, context.DeadlineExceeded) {
+		return ErrTimeout
+	}
+	var unavailable *serviceerror.Unavailable
+	if errors.As(err, &unavailable) {
+		return ErrUnavailable
 	}
 	var appErr *temporal.ApplicationError
 	if errors.As(err, &appErr) {

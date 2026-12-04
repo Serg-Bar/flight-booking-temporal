@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { api, ApiError, type Flight, type Order } from './api';
+import { api, ApiError, outcomeUnknown, type Flight, type Order } from './api';
 import { useCountdown, useOrder, useSeats } from './hooks';
 import { formatCountdown, isTerminal } from './polling';
 
@@ -13,9 +13,16 @@ const STATUS_LABEL: Record<Order['status'], string> = {
   EXPIRED: 'Reservation expired',
 };
 
+/** The parts of an order that a seat change or payment alters, as one comparable value. */
+type OrderState = string;
+const orderState = (o?: Order): OrderState => `${o?.status}/${o?.version}`;
+
 export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orderId: string; onRestart: () => void }) {
   const queryClient = useQueryClient();
-  const orderQuery = useOrder(orderId);
+  // Set when a seat change or payment got no definite answer: it may still be
+  // applied, so the page says so and reads the order status until it changes.
+  const [unconfirmed, setUnconfirmed] = useState<{ what: 'seats' | 'payment'; sentAt: OrderState }>();
+  const orderQuery = useOrder(orderId, !!unconfirmed);
   const order = orderQuery.data;
   const seatsQuery = useSeats(flight.id, orderId, order?.status);
   const remaining = useCountdown(order);
@@ -27,8 +34,15 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
 
   // Start from the server's seats whenever they change (first load, after an update).
   const serverSeats = order?.seats.join(',');
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the seat list's value, not identity
+  // Keyed on the seat list's value, not its identity.
   useEffect(() => setSelected(order?.seats ?? []), [serverSeats]);
+
+  // Once the order differs from what it was when the request was sent, the
+  // request has been accounted for (or overtaken) and the notice can go.
+  const state = orderState(order);
+  useEffect(() => {
+    if (unconfirmed && state !== unconfirmed.sentAt) setUnconfirmed(undefined);
+  }, [state, unconfirmed]);
 
   // Refresh the seat map once when the order reaches its final state.
   useEffect(() => {
@@ -39,29 +53,35 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
     queryClient.setQueryData(['order', orderId], o);
     void queryClient.invalidateQueries({ queryKey: ['seats', flight.id] });
   };
-  const onError = (e: Error) => {
-    setMessage(e.message);
-    if (e instanceof ApiError) {
-      setTaken(e.seats);
-      void queryClient.invalidateQueries({ queryKey: ['order', orderId] });
-      void queryClient.invalidateQueries({ queryKey: ['seats', flight.id] });
+  const onError = (what: 'seats' | 'payment') => (e: Error, _vars: void, sentAt?: OrderState) => {
+    if (outcomeUnknown(e)) {
+      // Not a failure: the request may still be applied.
+      if (sentAt !== undefined) setUnconfirmed({ what, sentAt });
+    } else {
+      setMessage(e.message);
+      if (e instanceof ApiError) setTaken(e.seats);
     }
+    void queryClient.invalidateQueries({ queryKey: ['order', orderId] });
+    void queryClient.invalidateQueries({ queryKey: ['seats', flight.id] });
+  };
+  const onMutate = (): OrderState => {
+    setMessage(undefined);
+    setUnconfirmed(undefined);
+    setTaken([]);
+    return state; // the order as it was when the request was sent
   };
 
   const holdSeats = useMutation({
-    mutationFn: () => api.setSeats(orderId, selected),
-    onMutate: () => {
-      setMessage(undefined);
-      setTaken([]);
-    },
+    mutationFn: () => api.setSeats(orderId, selected, order?.version ?? 0),
+    onMutate,
     onSuccess: onOrder,
-    onError,
+    onError: onError('seats'),
   });
   const pay = useMutation({
     mutationFn: () => api.pay(orderId, code),
-    onMutate: () => setMessage(undefined),
+    onMutate,
     onSuccess: onOrder,
-    onError,
+    onError: onError('payment'),
   });
 
   if (orderQuery.isError && !orderQuery.data) {
@@ -161,7 +181,15 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
           </p>
         )}
         {order.failureReason && <p className="error">{order.failureReason}</p>}
-        {message && <p className="error">{message}</p>}
+        {unconfirmed && (
+          <p className="warning" role="status">
+            {unconfirmed.what === 'payment'
+              ? 'We have not had an answer about your payment yet. It may still go through.'
+              : 'We have not had an answer about your seat change yet. It may still be applied.'}{' '}
+            Checking the order status… If it does not change, you can safely try again.
+          </p>
+        )}
+        {message && !isTerminal(order.status) && <p className="error">{message}</p>}
 
         {isTerminal(order.status) && <button onClick={onRestart}>Start a new booking</button>}
         <p className="muted small">Order {order.orderId}</p>

@@ -28,6 +28,8 @@ export interface Order {
   flightId: string;
   status: OrderStatus;
   seats: string[];
+  /** Counts applied seat changes; sent back with the next seat change. */
+  version: number;
   expiresAt?: string;
   failureReason?: string;
   confirmationCode?: string;
@@ -45,6 +47,16 @@ export class ApiError extends Error {
   ) {
     super(message);
   }
+}
+
+/**
+ * Whether a failed change (seat selection or payment) may still have been
+ * applied. A 4xx response is a definite "no". Anything else is not: a timeout
+ * (504), a server-side failure, or a network error after the request was sent.
+ * The caller must then read the order status instead of reporting a failure.
+ */
+export function outcomeUnknown(e: unknown): boolean {
+  return !(e instanceof ApiError) || e.status >= 500;
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -72,8 +84,9 @@ export const api = {
     ),
   createOrder: (flightId: string) => request<Order>('POST', '/api/orders', { flightId }).then(withReceivedAt),
   order: (orderId: string) => request<Order>('GET', `/api/orders/${orderId}`).then(withReceivedAt),
-  setSeats: (orderId: string, seats: string[]) =>
-    request<Order>('PUT', `/api/orders/${orderId}/seats`, { seats }).then(withReceivedAt),
+  /** version is the order version the selection was based on; a stale one is refused. */
+  setSeats: (orderId: string, seats: string[], version: number) =>
+    request<Order>('PUT', `/api/orders/${orderId}/seats`, { seats, version }).then(withReceivedAt),
   pay: (orderId: string, code: string) =>
     request<Order>('POST', `/api/orders/${orderId}/payment`, { code }).then(withReceivedAt),
 };
