@@ -1,0 +1,79 @@
+// Thin client for the REST API. Types mirror the Go JSON responses.
+
+export type OrderStatus =
+  | 'PENDING'
+  | 'SEATS_HELD'
+  | 'PAYMENT_PROCESSING'
+  | 'CONFIRMED'
+  | 'FAILED'
+  | 'EXPIRED';
+
+export interface Flight {
+  id: string;
+  from: string;
+  to: string;
+  departure: string;
+  rows: number;
+  columns: string;
+}
+
+export interface Seat {
+  id: string;
+  status: 'available' | 'held' | 'booked';
+  mine?: boolean;
+}
+
+export interface Order {
+  orderId: string;
+  flightId: string;
+  status: OrderStatus;
+  seats: string[];
+  expiresAt?: string;
+  failureReason?: string;
+  confirmationCode?: string;
+  serverTime: string;
+  /** Client clock when the response arrived; used with serverTime for skew. */
+  receivedAt: number;
+}
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+    message: string,
+    public seats: string[] = [],
+  ) {
+    super(message);
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const e = data?.error ?? {};
+    throw new ApiError(res.status, e.code ?? 'unknown', e.message ?? res.statusText, e.seats ?? []);
+  }
+  return data as T;
+}
+
+const withReceivedAt = (o: Omit<Order, 'receivedAt'>): Order => ({ ...o, receivedAt: Date.now() });
+
+export const api = {
+  flights: () => request<Flight[]>('GET', '/api/flights'),
+  seats: (flightId: string, orderId?: string) =>
+    request<Seat[]>(
+      'GET',
+      `/api/flights/${flightId}/seats${orderId ? `?orderId=${encodeURIComponent(orderId)}` : ''}`,
+    ),
+  createOrder: (flightId: string) => request<Order>('POST', '/api/orders', { flightId }).then(withReceivedAt),
+  order: (orderId: string) => request<Order>('GET', `/api/orders/${orderId}`).then(withReceivedAt),
+  setSeats: (orderId: string, seats: string[]) =>
+    request<Order>('PUT', `/api/orders/${orderId}/seats`, { seats }).then(withReceivedAt),
+  pay: (orderId: string, code: string) =>
+    request<Order>('POST', `/api/orders/${orderId}/payment`, { code }).then(withReceivedAt),
+};

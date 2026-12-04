@@ -1,0 +1,4 @@
+.temporal/
+web/node_modules/
+web/dist/
+.claude/
