@@ -27,8 +27,17 @@ func Dial(cfg config.Config, log *slog.Logger) (client.Client, error) {
 }
 
 // NewWorker returns a worker with every workflow and activity registered.
+//
+// The poller behaviour is set on purpose. By default the SDK runs two workflow
+// task pollers that share the worker's normal and sticky task queues and prefer
+// the sticky one while it reports a backlog. Under a burst of Updates both
+// pollers stayed on the sticky queue, and a flight workflow's task waited on the
+// normal queue for up to a minute and a half. This behaviour gives the normal
+// queue its own poller. See the README, "Stall under a burst of requests".
 func NewWorker(c client.Client, taskQueue string, gateway *payment.Gateway) worker.Worker {
-	w := worker.New(c, taskQueue, worker.Options{})
+	w := worker.New(c, taskQueue, worker.Options{
+		WorkflowTaskPollerBehavior: worker.NewPollerBehaviorAutoscaling(worker.PollerBehaviorAutoscalingOptions{}),
+	})
 	w.RegisterWorkflow(order.OrderWorkflow)
 	w.RegisterWorkflow(inventory.FlightWorkflow)
 	w.RegisterActivity(&inventory.Activities{Client: c})
