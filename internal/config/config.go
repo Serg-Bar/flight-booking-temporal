@@ -26,7 +26,7 @@ type Config struct {
 	// PaymentLatency is the maximum simulated latency of one validation call.
 	PaymentLatency time.Duration
 	// FlightUpdateBudget is how many commands a flight workflow run handles
-	// before it continues as new. Temporal terminates a run at 2,000 Updates.
+	// before it continues as new. Temporal limits a run to 2,000 Updates.
 	FlightUpdateBudget int
 }
 

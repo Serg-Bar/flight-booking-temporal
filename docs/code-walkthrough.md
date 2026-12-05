@@ -31,7 +31,7 @@ Three processes and a browser:
 | API | [`cmd/api/main.go`](../cmd/api/main.go) | Stateless HTTP server. Translates REST calls into Temporal start, Update and Query calls. |
 | Web app | [`web/src/main.tsx`](../web/src/main.tsx) | React app. Polls the API and shows a local countdown. |
 
-There is no application database. Two kinds of workflow hold all state:
+There is no application database, so there is nothing extra to run. A single store does not remove inconsistency, though: the two kinds of workflow below are independent, can disagree for a while, and are brought back into agreement only by the order's own retries ([section 4](#what-temporal-guarantees-and-what-it-does-not)). Two kinds of workflow hold all state:
 
 - **`OrderWorkflow`**, one per order, ID `order-<uuid>`. It runs the order from creation to a terminal status.
 - **`FlightWorkflow`**, one per flight, ID `flight-<id>`. It never ends; it holds the flight's seat inventory.
@@ -172,7 +172,7 @@ func (l *Ledger) Apply(cmd Command) Result {
 ```
 
 - **Why store the result, not just the number.** A retried `hold` must get the same answer as the original. If the first attempt answered "conflict" and the seat was freed before the retry arrived, re-running the command would answer "ok" and the two attempts would disagree. `TestDuplicateReturnsStoredResult` in [`ledger_test.go`](../internal/inventory/ledger_test.go) covers exactly this.
-- **Why `Closed`.** After `release` or `book`, a later `hold` from the same order is refused ([`ledger.go:105`](../internal/inventory/ledger.go#L105)). A finished order can never hold seats again.
+- **Why `Closed`.** After `release` or `book`, a later `hold` from the same order is refused ([`ledger.go:105`](../internal/inventory/ledger.go#L105)). A finished order cannot hold seats again while its record is kept (see [pruning](#pruning-the-ledgers-order-records)).
 - **Why plain Go.** The seat rules are testable without Temporal (8 tests, milliseconds), and the same type is reused as the fake inventory in the order workflow tests.
 
 ### `internal/order`
@@ -312,7 +312,7 @@ It has no blocking call, so nothing else in that workflow can run between its fi
 **Failure paths.**
 
 - No answer within 15 s ([`handlers.go:24`](../internal/api/handlers.go#L24)) → 504 `timeout`. The Update may still be applied later; the browser reads the order until it settles.
-- The flight workflow is switching runs or the worker is busy → the activity fails with a transport error and is retried without limit; the user just waits longer.
+- The flight workflow is switching runs or the worker is busy → the activity fails with a transport error and is retried, with no attempt limit, for as long as the order workflow is running; the user waits longer.
 - Unknown seat → 422 from the API, before Temporal is involved.
 
 ### D. Changing seats
@@ -387,11 +387,11 @@ o.code = code
 return o.snapshot(), nil
 ```
 
-- **The timer stops** because the main loop only waits while the status is `PENDING` or `SEATS_HELD` ([`workflow.go:97`](../internal/order/workflow.go#L97)). Seats cannot expire mid-payment.
+- **The timer stops** because the main loop only waits while the status is `PENDING` or `SEATS_HELD` ([`workflow.go:97`](../internal/order/workflow.go#L97)). The order therefore does not expire its seats mid-payment.
 - **A second payment or a seat change is refused** from this point: both guards reject `PAYMENT_PROCESSING`.
 - **The code is cleared** from workflow state as soon as validation returns ([`workflow.go:249`](../internal/order/workflow.go#L249)). It remains in the event history.
-- **Failure reasons** are distinct: three failed attempts ([`workflow.go:252`](../internal/order/workflow.go#L252)), the 45 s limit ([`workflow.go:254-257`](../internal/order/workflow.go#L254)), or a failed charge ([`workflow.go:265`](../internal/order/workflow.go#L265)). All three go through [`fail`](../internal/order/workflow.go#L288), which releases the seats.
-- **After a successful charge** the only step left is `book`. It can fail only for infrastructure reasons, because only this order can release its own holds, so it is retried without limit.
+- **Failure reasons** are distinct: three failed attempts ([`workflow.go:252`](../internal/order/workflow.go#L252)), the 45 s limit ([`workflow.go:254-257`](../internal/order/workflow.go#L254)), or a failed charge ([`workflow.go:265`](../internal/order/workflow.go#L265)). All three go through [`fail`](../internal/order/workflow.go#L288), which sends `release`.
+- **After a successful charge** the only step left is `book`. By design it should fail only for infrastructure reasons, because only this order can release its own holds, so it has no attempt limit. If the workflow is terminated in this window, the charge stands and the seats stay held, not booked.
 
 ### G. Expiry
 
@@ -445,7 +445,7 @@ The browser does not decide expiry. It shows a countdown from `expiresAt` correc
 
 ### H. Worker crash and recovery
 
-A workflow's state is not in the worker's memory in any durable sense. It is rebuilt by replaying the event history, so losing a worker loses no state.
+A workflow's state is not in the worker's memory in any durable sense. It is rebuilt by replaying the event history, so losing a worker loses no workflow state. The gateway's memory is the exception.
 
 | When the worker stops | What happens |
 |---|---|
@@ -454,7 +454,7 @@ A workflow's state is not in the worker's memory in any durable sense. It is reb
 | During a `ValidatePayment` attempt | The server sees no result within 10 s and schedules the next attempt. The lost attempt counts as one of the three. |
 | For more than 45 s during validation | The server records the schedule-to-close timeout with no worker running. When a worker returns, the order fails with "could not be validated in time" and releases its seats. No charge is made. Verified manually. |
 | After the gateway charged but before Temporal recorded the result | The activity is retried. A real provider would recognise the idempotency key. The simulated gateway keeps keys in the crashed process's memory, so the retry charges again. This is the known limit of the simulation. |
-| During `book` or `release` | Retried without limit; the ledger answers duplicates from its records. |
+| During `book` or `release` | Retried with no attempt limit once a worker is back; the ledger answers duplicates from its records. |
 
 Other restarts:
 
@@ -510,9 +510,9 @@ sequenceDiagram
 A workflow's main function and its Update handlers are coroutines run by one dispatcher. Exactly one runs at a time, and control changes hands only where the running one blocks: `ExecuteActivity(...).Get`, a timer, `Await`, or `Mutex.Lock`. This is cooperative scheduling, not parallelism. It gives two rules:
 
 1. **Code with no blocking call is atomic** with respect to the rest of that workflow.
-2. **Code that blocks can be interleaved** at each blocking point, and must protect its invariants itself.
+2. **A blocking call is a point where other coroutines can run.** The code before it and the code after it are each still atomic. What is at risk is an invariant that spans the blocking point, such as "check the state, then write it". Only that critical section needs protection.
 
-`FlightWorkflow` relies on rule 1. `OrderWorkflow` has handlers that block on an activity, so it needs rule 2.
+`FlightWorkflow` relies on rule 1: its handler has no blocking call at all. `OrderWorkflow` has handlers whose critical section contains an activity call, so it applies rule 2 with a mutex.
 
 ### The two mutexes
 
@@ -520,8 +520,8 @@ A workflow's main function and its Update handlers are coroutines run by one dis
 |---|---|---|
 | Where | [`order.mu`](../internal/order/workflow.go#L61) | [`Gateway.mu`](../internal/payment/gateway.go#L23); `fakeInventory.mu` in tests |
 | Protects | Order state across blocking points in workflow coroutines | Gateway maps and RNG against real goroutines |
-| Kind | Deterministic and replay-safe; a waiting coroutine yields to the dispatcher | An OS-level lock |
-| Wrong place for it | Activities (no workflow context there) | Workflow code: it is not needed, and blocking a real lock would stall the dispatcher |
+| Kind | Deterministic and replay-safe; a waiting coroutine yields to the workflow dispatcher | A Go synchronization primitive: it makes goroutines wait, and the Go runtime schedules them |
+| Wrong place for it | Activities (no workflow context there) | Workflow code: the SDK's dispatcher does not know about it, so a coroutine waiting on one would not yield to other coroutines. It is also not needed there. |
 
 ### Critical sections in `OrderWorkflow`
 
@@ -539,15 +539,15 @@ Validators run before an Update is accepted and reject early without writing any
 
 ### Single writer
 
-Each piece of state has one writer ([table in section 1](#who-owns-which-state)). The API never writes state; it sends requests to the owner. An order never writes seat state; it sends commands to the flight. This is what removes the need for locks between processes.
+Each piece of state has one writer ([table in section 1](#who-owns-which-state)). The API never writes state; it sends requests to the owner. An order never writes seat state; it sends commands to the flight. This is what removes the need for locks between processes. It does not make the owners agree with each other at every moment.
 
-It holds with several workers because of what the Temporal service does, not because of anything in this code: the service hands out at most one workflow task per run at a time, and a worker that answers late for a superseded task is refused. Two workers therefore cannot both advance one flight's ledger.
+With several workers it depends on what the Temporal service does, not on anything in this code: the service hands out at most one workflow task per run at a time, and a worker that answers late for a superseded task is refused. Two workers should therefore not be able to advance one flight's ledger at once. This was not tested here.
 
 ### Mechanisms and what breaks without them
 
 | Mechanism | Protects against | If it were removed |
 |---|---|---|
-| Non-blocking flight Update handler | Two orders holding one seat | An activity or timer inside the handler would let a second command run between the check and the write. Double booking becomes possible. |
+| Non-blocking flight Update handler | Two orders holding one seat | A blocking call placed between the seat check and the seat write would let a second command run in between, and double booking would become possible. A blocking call elsewhere in the handler would not break the ledger's atomicity, but it would add an interleaving point that then has to be reasoned about. |
 | All-or-nothing `hold` | Partial reservations | An order could end up with some of the seats it asked for and no clear answer. |
 | `workflow.Mutex` + re-check | Expiry, payment and seat change overlapping | An order could expire while a hold is in flight, or accept two payments. |
 | Ledger `(OrderID, Seq)` records | Retried or duplicated commands, including across continue-as-new | A retried `hold` could answer differently from the original; a late duplicate could re-hold released seats. |
@@ -558,21 +558,21 @@ It holds with several workers because of what the Temporal service does, not bec
 | Status change under the mutex | Double payment | Two `ChargePayment` schedules for one order. |
 | Gateway idempotency key | A retried charge attempt | Every retry of a lost attempt would charge again, even inside one process. |
 | Workflow ID `order-<id>` + reject duplicate | Two workflows for one order | Two independent state machines, two charges. |
-| Unlimited retries on inventory commands | The order and the flight disagreeing for good | A give-up after N attempts would leave seats held with no owner, or an order without its seats. |
+| No attempt limit on inventory commands | The order giving up while it and the flight disagree | A give-up after N attempts would leave seats held with no owner, or an order without its seats. The retries last only as long as the order workflow runs. |
 | 45 s schedule-to-close on validation | "Processing" that never ends | With no worker, validation would wait indefinitely. |
 | Poller option in `NewWorker` | The stall under bursts | See [debugging.md](debugging.md). |
 
 ### What Temporal guarantees, and what it does not
 
-- **It does:** persist every workflow decision before acting on it; replay a workflow to the same state; fire timers durably; retry activities according to policy; run one workflow task per run at a time.
-- **It does not give exactly-once activities.** An activity attempt whose completion was not recorded runs again, possibly while the first is still running. Every activity here is therefore either idempotent (`ApplyInventoryCommand`, `ChargePayment` by key), harmless to repeat (`ValidatePayment`, `SendConfirmation`), or both.
-- **It does not give a transaction across workflows.** An order and its flight are two histories. A seat is held in the ledger slightly before the order records it; an expired order reports no seats slightly before the flight frees them. The order closes each gap by retrying its command until the flight answers.
-- **It does not make an external call and its record atomic.** The gateway can charge and the worker can die before the result is recorded. Only a durable idempotency key at the provider closes that window.
+- **It does**, according to its documentation: persist every workflow decision before acting on it; replay a workflow to the same state, provided the workflow code is deterministic; fire timers durably; retry activities according to their policy; run one workflow task per run at a time. This design relies on those behaviours. It does not test them.
+- **It does not give exactly-once activities.** An activity attempt whose completion was not recorded may run again, possibly while the first is still running. Every activity here is therefore meant to be idempotent (`ApplyInventoryCommand`; `ChargePayment` by key, within the limit of the simulated gateway) or harmless to repeat (`ValidatePayment`, `SendConfirmation`).
+- **It does not give a transaction across workflows.** An order and its flight are two histories. A seat is held in the ledger slightly before the order records it; an expired order reports no seats slightly before the flight frees them. Keeping both histories in one store does not change this, and nothing reconciles the two independently. The order closes each gap by retrying its command until the flight answers, which works only while the order workflow is running and a worker is available. A terminated order workflow leaves the gap open.
+- **It does not make an external call and its record atomic.** The gateway can charge and the worker can die before the result is recorded. A durable idempotency key at the provider is what closes that window for a retry.
 
 ### Safety and liveness
 
-- **Safety** (nothing bad happens): one holder per seat, one accepted payment per order, no seat change after payment. These depend only on the rules above. They hold with zero, one or several workers, and under any timing.
-- **Liveness** (something good eventually happens): expiry is acted on, a payment finishes, the order and flight agree again. These need a running worker. With none, timers still fire on the server but no code reacts, so a hold lasts longer than its deadline and a payment stays in `PAYMENT_PROCESSING`.
+- **Safety** (nothing bad happens): one holder per seat, one accepted payment per order, no seat change after payment. Each is enforced inside a single workflow, so by design none depends on timing or on how many workers are running. That is an argument from the code and from Temporal's documented behaviour, supported by tests with one worker; it was not tested with several. "At most one charge" is not on this list: it depends on the gateway (see below).
+- **Liveness** (something good eventually happens): expiry is acted on, a payment finishes, the order and flight agree again. These need a running worker and a workflow that has not been terminated or failed, and none has a time bound. With no worker, timers still fire on the server but no code reacts, so a hold lasts longer than its deadline and a payment stays in `PAYMENT_PROCESSING`.
 
 ### Several workers
 
@@ -580,7 +580,7 @@ Not tested. From the code:
 
 | Area | With several worker processes |
 |---|---|
-| Workflows | Correct. State is in Temporal; any worker can run any task. |
+| Workflows | Expected to be correct: state is in Temporal and any worker can run any task. |
 | `StartFlights` | Safe to run in each; *use existing* makes it idempotent. |
 | Inventory activity | Can run in a different process from the flight workflow. It talks to the flight through Temporal, not through memory. |
 | Simulated gateway | **Not correct as a de-duplication store.** Each process has its own key map. A charge retried on another worker charges again. |
@@ -595,7 +595,7 @@ Not tested. From the code:
 - **An activity to reach another workflow.** Workflow code cannot send an Update to another workflow, so `ApplyInventoryCommand` does it with a client. The activity is registered with the worker's own client ([`app.go:43`](../internal/app/app.go#L43)).
 - **Activities referenced by method value.** The workflow names an activity by a method on a nil pointer (`var a *Activities; a.ValidatePayment`, [`workflow.go:245-248`](../internal/order/workflow.go#L245)). The SDK only reads the method's name; nothing is called on the nil pointer. This keeps the call type-checked.
 - **Determinism.** Workflow code uses `workflow.Now`, never `time.Now`; no goroutines, no random numbers, no I/O. The ledger iterates over maps, which Go does in random order, but the iteration order never decides an outcome and every returned seat list is sorted ([`ledger.go:143`](../internal/inventory/ledger.go#L143), [`182`](../internal/inventory/ledger.go#L182)). The confirmation code is derived from the order ID, not generated ([`workflow.go:332`](../internal/order/workflow.go#L332)).
-- **Finishing cleanly.** Both workflows wait for `AllHandlersFinished` before they return or continue-as-new ([`order/workflow.go:121`](../internal/order/workflow.go#L121), [`inventory/workflow.go:69`](../internal/inventory/workflow.go#L69)), so an Update that was accepted always gets its answer.
+- **Finishing cleanly.** Both workflows wait for `AllHandlersFinished` before they return or continue-as-new ([`order/workflow.go:121`](../internal/order/workflow.go#L121), [`inventory/workflow.go:69`](../internal/inventory/workflow.go#L69)), so an Update that was accepted gets its answer when the workflow exits normally. A workflow that is terminated or fails does not answer.
 - **Timeouts.** Start-to-close bounds one attempt and is what detects a dead worker. Schedule-to-close bounds the whole activity, including time spent waiting for a worker; only `ValidatePayment` has one.
 - **Limits.** Temporal documents 2,000 Updates per run and 10 in flight at once. Continue-as-new handles the first. The second was not measured here; an Update refused for that reason would be retried by the activity after its 1 s backoff.
 - **Task queues and the stall.** A worker polls a normal queue and its own sticky queue. The default pollers could all sit on the sticky queue; [`app.go:39`](../internal/app/app.go#L39) gives each queue its own. Details in [debugging.md](debugging.md).
@@ -625,7 +625,7 @@ Two details worth knowing:
 
 **API → browser.** [`outcomeUnknown`](../web/src/api.ts#L58) splits errors in two: a 4xx is a definite refusal and is shown; anything else may have been applied, so the page shows a neutral notice, polls every second ([`polling.ts:19`](../web/src/polling.ts#L19)) and clears the notice once the order's status or version changes ([`OrderView.tsx:43-45`](../web/src/OrderView.tsx#L43)).
 
-**Inside the workflow.** Three kinds of activity failure are handled differently: inventory commands never give up; validation failure is a business outcome (`FAILED`, seats released); a confirmation that cannot be sent is logged and ignored. The one compensation is `release`. There is no refund step.
+**Inside the workflow.** Three kinds of activity failure are handled differently: inventory commands have no attempt limit; validation failure is a business outcome (`FAILED`, seats released); a confirmation that cannot be sent is logged and ignored. The one compensation is `release`. There is no reconciliation or refund step for a charge whose outcome is unknown ([section 11](#payment)).
 
 Outcomes that "cannot happen" (`stale` or `closed` for a live order, a failed `book` after a charge) return a plain error and fail the workflow ([`workflow.go:161-165`](../internal/order/workflow.go#L161), [`272-275`](../internal/order/workflow.go#L272)). In that case, and if an operator cancels or terminates the workflow during payment, the order's last readable status stays `PAYMENT_PROCESSING` and the page keeps polling. This is not handled.
 
@@ -698,7 +698,9 @@ So the swap is moderate and contained, and the reason is the `Ledger`'s isolatio
 
 **What PostgreSQL would not fix.** Moving inventory to PostgreSQL alone does not make a seat change atomic with the order workflow. The seat write commits in PostgreSQL; the order's knowledge of it is an event in Temporal's history. Those are two systems with no shared transaction. The activity can commit and the worker can die before the result is recorded, so the retry must still be recognised. The `(order, seq)` rule and "retry until answered" stay exactly as they are; they just move into a table.
 
-**What it would give:** reads without a running worker, queries across flights, no per-flight serial bottleneck, no continue-as-new, and a place for an outbox table if events are published.
+**It would not remove the per-flight bottleneck either, in this form.** Locking one ledger row per flight `FOR UPDATE` serializes writes per flight exactly as the flight workflow does now. Seat-level concurrency needs a different schema and transaction design: one row per seat, a transaction that locks only the requested seats (in a fixed order, to avoid deadlocks) and still succeeds or fails as a whole, and the per-order command records in their own table. That is a redesign of how the `Ledger`'s rules are stored and enforced, not a move.
+
+**What it would give:** reads without a running worker, queries across flights, no continue-as-new, and a place for an outbox table if events are published.
 
 ---
 
@@ -788,10 +790,10 @@ A late `hold` from an order whose record was dropped would pass both checks and 
 
 ### Hold leases
 
-Today only the order can release its holds. If an operator terminates an order workflow, its seats stay held for ever. A lease (each hold carries an expiry that the ledger enforces) fixes that, but a naive lease breaks a rule the current design keeps: **a paid order never loses its seats**. A lease must therefore:
+Today only the order can release its holds. If an operator terminates an order workflow, its seats stay held for ever. A lease (each hold carries an expiry that the ledger enforces) fixes that, but a naive lease breaks a rule the current design is built to keep: **a paid order does not lose its seats**. A lease must therefore:
 
 - not expire while the order is in `PAYMENT_PROCESSING`. The order has to renew or pin the hold when payment is accepted (an earlier design had exactly such a "lock for payment" command);
-- cover the case where a charge outcome is unknown. The seats must stay pinned until the charge is confirmed or reversed, however long that takes;
+- cover the case where a charge outcome is unknown. The seats must stay pinned until the outcome has been reconciled with the provider and the charge is then confirmed or reversed, however long that takes;
 - be longer than the order's own timer plus the worst-case delay, so the order, not the lease, normally decides expiry.
 
 ### Events and push updates
@@ -811,7 +813,7 @@ The source of truth for an order is a Temporal Query, which cannot be subscribed
 ### Payment
 
 - A real provider with durable idempotency keys is what makes a retried charge safe. The simulated gateway's keys live in one process.
-- A charge whose outcome is unknown needs a void or refund step. There is none: if all five charge attempts fail after the provider actually charged, the order fails and the seats are released.
+- A charge whose outcome is unknown needs reconciliation before any decision. The workflow would first ask the provider what happened to that idempotency key (or wait for its notification). Only then can it choose: if the charge exists, book the seats, or void or refund it if they can no longer be booked; if it does not exist, retry or release the seats. Releasing seats or refunding on a guess can leave a paying customer without seats, or return money that was never taken. None of this exists today: if all five charge attempts fail, the order fails and releases its seats without knowing whether the provider charged.
 - A worker crash during validation uses one of the three attempts. Counting only real declines would need a workflow-level loop instead of the activity retry policy.
 
 ### Operations

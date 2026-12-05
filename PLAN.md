@@ -222,7 +222,7 @@ One uncertainty: I have not confirmed how the test environment holds an activity
 - **Payment code in workflow history.** It is stored unencrypted and visible in the Temporal UI. Production fix: a Payload Codec.
 - **Terminated workflows.** If an operator terminates an order workflow, its seats stay held. If a flight workflow is terminated, its inventory is lost. Production fix: hold leases that cannot lapse during payment or while a charge outcome is unknown, or inventory in a database.
 - **No payment progress detail.** The UI does not show which attempt is running.
-- **Ambiguous charge.** A real gateway can time out after charging. Production fix: a void or refund step.
+- **Ambiguous charge.** A real gateway can time out after charging. Production fix: reconcile the outcome with the provider first, then void, refund or release the seats.
 - **Duplicate "create order" requests** create an extra empty order that expires.
 - **Reads need a worker.** Status and seat-map queries fail while no worker is running.
 - **Scale.** One workflow per flight handles commands one at a time. That is fine here; a busy flight at airline scale would need a database.

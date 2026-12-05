@@ -216,7 +216,7 @@ Each decision states what is **implemented** and its trade-off; work that is not
 - one scheduled charge per workflow (on replay a completed activity is read from history, not run again);
 - de-duplication by key in the gateway, because activities are at-least-once: an attempt whose completion was not recorded runs again.
 
-**Limit of the simulation.** The last layer is only as durable as the gateway's key store, and the simulated gateway keeps its keys in the memory of one worker process. If the worker crashes after the gateway call and before Temporal records the result, or the retry runs in a second worker, the retry charges again. With this gateway the system does not guarantee at most one charge across worker crashes or several workers. **Production:** a provider that stores idempotency keys durably, and a void or refund step for a charge whose outcome is unknown.
+**Limit of the simulation.** The last layer is only as durable as the gateway's key store, and the simulated gateway keeps its keys in the memory of one worker process. If the worker crashes after the gateway call and before Temporal records the result, or the retry runs in a second worker, the retry charges again. With this gateway the system does not guarantee at most one charge across worker crashes or several workers. **Production:** a provider that stores idempotency keys durably. A charge whose outcome is still unknown must first be reconciled with the provider; only then can the order decide to void, refund or release the seats.
 
 **Recovery.** Every failure path releases the seats: expiry, three failed validations, the validation limit, and a failed charge. The Temporal service enforces the 45 s limit even with no worker; acting on it needs one (see "Worker crash" in the demo script).
 
@@ -269,7 +269,7 @@ In addition to those stated above: serial processing per flight (§1), the unenc
 
 | Limitation | Production improvement |
 |---|---|
-| The simulated gateway keeps idempotency keys in one worker's memory, so duplicate-charge protection does not survive a worker crash or span several workers. No void or refund step. (§3) | A provider's durable idempotency keys; a compensation step for an unknown charge outcome |
+| The simulated gateway keeps idempotency keys in one worker's memory, so duplicate-charge protection does not survive a worker crash or span several workers. An unknown charge outcome is not reconciled. (§3) | A provider's durable idempotency keys; reconciliation with the provider before deciding to void, refund or release seats |
 | An order and its flight can disagree briefly, and for as long as no worker is running (§1) | Acceptable here. Moving inventory to PostgreSQL alone would not change it: the database and the workflow history still commit separately, so the idempotent command and the retry stay. |
 | Terminating an order workflow leaves its seats held; terminating a flight workflow loses its inventory | Hold leases that the order renews or pins once payment is accepted, so a hold cannot lapse during payment or while a charge outcome is unknown. Restricted terminate permissions. |
 | The ledger keeps one record per order and passes them all to each new run, so Temporal's payload size limit caps the orders per flight | Prune closed orders' records, but only with a retention period or a fence that still refuses a late command. Dropping a record outright would let a stale `hold` re-hold seats for a finished order. |

@@ -58,8 +58,8 @@ func FlightWorkflow(ctx workflow.Context, state FlightState) error {
 		return err
 	}
 
-	// Temporal terminates a run after 2,000 Updates, so hand the state to a fresh
-	// run well before that. Handlers never block, so they are always finished here;
+	// Temporal limits a run to 2,000 Updates, so hand the state to a fresh run
+	// well before that. Handlers never block, so they are always finished here;
 	// the explicit wait documents the rule that continue-as-new needs it.
 	if err := workflow.Await(ctx, func() bool {
 		return handled >= state.UpdateBudget || workflow.GetInfo(ctx).GetContinueAsNewSuggested()
