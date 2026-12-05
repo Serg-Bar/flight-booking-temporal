@@ -81,7 +81,7 @@ Eight shared pollers also showed no stall, but by the SDK's code they can still 
 | Runs that stalled | 4 of 48 (2 of them failed the test) | 0 of 240 |
 | Slowest seat request | over 15 s (API limit) | 1.6 s |
 
-Unloaded, the full end-to-end suite passed 16 of 16 runs after the fix. `TestSeatRace` fails if any request gets no answer, so a return of the stall would be visible.
+Unloaded, the full end-to-end suite passed 19 of 19 runs after the fix. `TestSeatRace` fails if any request gets no answer, so a return of the stall would be visible.
 
 These are counts from repeated runs. They are strong evidence that the fix works, not proof that a stall cannot happen.
 

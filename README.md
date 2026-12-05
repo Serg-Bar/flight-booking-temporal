@@ -5,22 +5,70 @@ A flight seat reservation and payment system: a Go REST API and a Go Temporal wo
 - **One workflow per order** runs it end to end: a 15-minute seat hold that restarts on changes, payment validation (10 s per attempt, 3 attempts, 15% simulated failure), then charge, booking and confirmation.
 - **One workflow per flight** owns the seat inventory and applies seat commands one at a time. That is what prevents double booking.
 
+```mermaid
+flowchart TB
+    web["React web app<br/>adaptive polling, local countdown"]
+    api["Go REST API<br/>stateless, Temporal client"]
+
+    subgraph temporal["Temporal dev server: stores state and dispatches tasks, runs no application code"]
+        svc["Temporal service<br/>records events, timers and retries"]
+        db[("SQLite file<br/>workflow event histories")]
+        tq[["Task queue: flight-booking"]]
+    end
+
+    subgraph worker["Go worker process: runs all application code"]
+        subgraph wf["Workflows: orchestration and state"]
+            order["OrderWorkflow, one per order<br/>owns status, seats, version, hold timer"]
+            flight["FlightWorkflow, one per flight<br/>owns the seat inventory (Ledger)"]
+        end
+        subgraph act["Activities: side effects"]
+            inv["ApplyInventoryCommand"]
+            pay["ValidatePayment<br/>ChargePayment"]
+            conf["SendConfirmation<br/>logs, stands in for email or SMS"]
+        end
+        gw["Simulated payment gateway<br/>in worker memory,<br/>stands in for an external provider"]
+    end
+
+    web -->|"REST /api"| api
+    api -->|"start workflow, Update, Query"| svc
+    svc --- db
+    svc --> tq
+    tq -->|"workflow and activity tasks, polled by the worker"| worker
+    order -.->|"schedules activities"| act
+    inv -.->|"Update via Temporal: seat command"| flight
+    pay -->|"validate, charge"| gw
+
+    classDef orchestration fill:#dbeafe,stroke:#1d4ed8,color:#111827
+    classDef execution fill:#dcfce7,stroke:#15803d,color:#111827
+    classDef storage fill:#f3f4f6,stroke:#4b5563,color:#111827
+    classDef external fill:#ffedd5,stroke:#c2410c,color:#111827
+    class order,flight orchestration
+    class inv,pay,conf execution
+    class svc,db,tq storage
+    class gw external
 ```
-Browser (React)  ── REST + adaptive polling ──►  API server (Go, stateless)
-                                                     │ Temporal client
-                                                     ▼
-                                          Temporal dev server (--db-filename)
-                                                     │
-                                                     ▼
-                                               Worker (Go)
-                                                ├─ OrderWorkflow   one per order: timer, payment, booking
-                                                ├─ FlightWorkflow  one per flight: seat inventory (Ledger)
-                                                └─ Activities      inventory commands, payment, confirmation
-```
+
+Solid arrows are direct calls. Dotted arrows are logical: a workflow does not call an activity or another workflow itself. It records a command, the Temporal service puts a task on the queue, and the worker picks it up. Each workflow owns its state, and Temporal persists that state as the workflow's event history.
+
+## Walkthrough
+
+Screenshots of the running application (headless Chrome, 1280 px wide). The grey and orange seats belong to other orders.
+
+| Seats reserved, hold timer running | Booking confirmed |
+|---|---|
+| ![Seats reserved with the hold countdown and the payment form](docs/screenshots/03-seats-reserved-countdown.png) | ![Booking confirmed with a confirmation code](docs/screenshots/05-booking-confirmed.png) |
+| **Payment failed after three attempts** (code `00000`) | **Reservation expired, seats released** (`HOLD_DURATION=30s`) |
+| ![Payment failed with the reason and the seats released](docs/screenshots/06-payment-failed.png) | ![Reservation expired with the seats released](docs/screenshots/07-reservation-expired.png) |
+
+The confirmed order in the Temporal UI: one `OrderWorkflow` run with its two Updates (`setSeats`, `submitPayment`), its activities and its timers. The **Event History** tab lists the 47 events behind this view.
+
+![Temporal UI timeline of a completed OrderWorkflow](docs/screenshots/09-temporal-order-workflow.png)
+
+More: [flight selection](docs/screenshots/01-flight-selection.png) · [seat map](docs/screenshots/02-seat-map.png) · [payment processing](docs/screenshots/04-payment-processing.png) · [seat conflict](docs/screenshots/08-seat-conflict.png)
 
 ## Running it
 
-Prerequisites: Go 1.26+ (required by the Temporal Go SDK; developed on 1.27), the [Temporal CLI](https://docs.temporal.io/cli), and Node 20.19+ or 22.12+ (required by Vite 8; developed on Node 24).
+Prerequisites: Go 1.26+ (required by the Temporal Go SDK; developed on 1.27), the [Temporal CLI](https://docs.temporal.io/cli) (`brew install temporal` on macOS), and Node 20.19+ or 22.12+ (required by Vite 8; developed on Node 24).
 
 Run each command in its own terminal, from the repository root:
 
@@ -49,7 +97,7 @@ Environment variables. The defaults follow the assignment.
 
 ### Demo script
 
-Every scenario was run against the real stack. Expiry, stale seat change, timeout recovery and server restart were repeated on the final code.
+Every scenario was run against the real stack on the final code.
 
 | Scenario | How | What you see |
 |---|---|---|
@@ -57,7 +105,7 @@ Every scenario was run against the real stack. Expiry, stale seat change, timeou
 | Timer refresh | Change the selection and press **Update seats** | The countdown restarts at 15:00 (re-submitting the same seats does not restart it) |
 | Expiry | `HOLD_DURATION=2m make api`, reserve seats, wait | "Reservation expired"; the seats become available |
 | Payment failure | Pay with `00000` | Three attempts (visible in the worker log and Temporal UI), then "Payment could not be validated after 3 attempts" and released seats |
-| Seat conflict | Two browser windows, same flight, reserve the same seat | The second gets "some seats are no longer available" and the seat is outlined |
+| Seat conflict | Open the same flight in two browser windows, select the same seat in both, then press **Reserve** in each | The second gets "some seats are no longer available" and the seat is outlined |
 | Stale seat change | Reserve seats, then send an out-of-date request (the order ID is shown on the page): `curl -X PUT localhost:8080/api/orders/<id>/seats -d '{"seats":["9A"],"version":0}'` | 409 `invalid_state`. The order keeps its seats and its timer. |
 | Timeout recovery | Reserve seats, stop the worker, enter a code, **Pay**, wait 15 s, start the worker again | A neutral "no answer yet, it may still go through" notice, not "payment failed". Once the worker is back: "Booking confirmed". |
 | Worker crash during payment | `PAYMENT_LATENCY=8s make worker`, pay, stop the worker, start it again within 45 s | The order completes. The interrupted attempt counts as one of the three. |
@@ -95,6 +143,7 @@ e2e                        end-to-end tests against a real Temporal dev server
 e2e/repro                  minimal reproduction of the worker stall (build tag `repro`, not run by make)
 web                        React + TypeScript + Vite + TanStack Query
 docs/debugging.md          investigation of the worker stall
+docs/screenshots           screenshots used in the walkthrough
 ```
 
 ## Tests
@@ -104,7 +153,7 @@ make test   # Go vet + unit/workflow/API tests with -race, frontend tests and ty
 make e2e    # end-to-end against a real dev server started by the test (~45 s)
 ```
 
-**Results on the final code:** 38 Go tests, 13 frontend tests and 6 end-to-end tests pass. `make build`, `make test` and `make e2e` also pass from a clean copy of the repository. The end-to-end suite passed 16 of 16 full runs (the last 6 on the final code), and the seat-race test passed 240 of 240 runs under heavy parallel load. These are counts from repeated runs, not a guarantee.
+**Results on the final code:** 38 Go tests, 13 frontend tests and 6 end-to-end tests pass. `make build`, `make test` and `make e2e` also pass from a clean copy of the repository. The end-to-end suite passed 19 of 19 full runs (the last 9 on the final code), and the seat-race test passed 240 of 240 runs under heavy parallel load. These are counts from repeated runs, not a guarantee.
 
 | Level | What is covered |
 |---|---|
@@ -134,7 +183,11 @@ Each decision states what is **implemented** and its trade-off. Work that is not
 - **Seats:** each flight's seats live in a long-running `FlightWorkflow` (an entity workflow) that wraps a plain Go `Ledger`.
 - **Catalogue:** static seed data. The API is stateless.
 
-**Why.** The assignment lists seat inventory under "business rules implemented by Temporal" and names entity workflows as an option. Temporal runs a workflow's handlers one at a time, and the flight's Update handler does not block, so each seat command is applied atomically with respect to the others on that flight. This serial execution prevents double booking without locks or transactions; the ledger tests and a 20-request race against a real server confirm it. With a single store there is nothing to reconcile after a crash.
+**Why.** The assignment lists seat inventory under "business rules implemented by Temporal" and names entity workflows as an option.
+
+**Why seat commands cannot interleave.** Workflow code runs one coroutine at a time, and handlers can switch only where one of them blocks: on an activity, a timer, an await or a mutex. The flight's Update handler has no such point. It applies the command to the in-memory `Ledger` and returns, so each seat command runs from start to finish before the next one starts. That prevents double booking without locks or transactions; the ledger tests and a 20-request race against a real server confirm it. The order workflow's handlers do block on an activity, which is why they need the mutex in §2.
+
+**Consistency between the two workflows.** One durable store means there is no second database to reconcile. It does not mean an order and its flight always agree: they are separate workflows with no transaction across them. A seat is held in the ledger shortly before the order records it, and an expired or failed order reports no seats shortly before the flight releases them. The order closes each gap by retrying its idempotent inventory command until the flight answers (§2), so a gap is short while a worker is running and lasts as long as the outage when none is.
 
 | Alternative | Why not here |
 |---|---|
@@ -159,31 +212,31 @@ Each decision states what is **implemented** and its trade-off. Work that is not
 | A request times out but is applied later | 504 means "outcome unknown"; the client reads the status | `TestTranslate`; e2e `TestTimedOutPaymentIsSettledByReadingStatus` |
 | Repeated HTTP requests | Repeating the current seats is a no-op. A repeated payment is rejected by the status check. A repeated create makes a second empty order, which expires. | Workflow and e2e tests |
 
-### 3. Payment: at most one charge, and recovery
+### 3. Payment: duplicate-charge protection and recovery
 
 **Implemented sequence**, run by the order workflow once a payment is accepted:
 
 1. The hold timer stops, so seats do not expire mid-payment.
-2. `ValidatePayment`: 10 s per attempt, 3 attempts with backoff. **A 45 s limit covers validation as a whole** (all attempts and their backoff). It is not a limit on the booking: the steps below run after it.
+2. `ValidatePayment`: 10 s per attempt, 3 attempts with backoff. **A 45 s limit covers validation as a whole**: all attempts, their backoff and any wait for a worker. It is not a limit on the order. The steps below have their own timeouts and need a running worker.
 3. `ChargePayment`, with the order ID as idempotency key.
 4. `Book` the seats, retried until it succeeds.
 5. `CONFIRMED`, then a best-effort confirmation.
 
-**One charge per order.** An idempotency key does nothing unless something enforces it. Four layers each close a different window:
+**Duplicate-charge protection.** An idempotency key does nothing unless something enforces it. Four layers each close a different window:
 
 | Layer | Closes | Enforced by |
 |---|---|---|
 | One workflow per order | Two processes charging one order | Workflow ID `order-<id>`, reuse policy *reject duplicate* |
 | One accepted payment per order | Double-click, repeated `POST /payment` | Status change under the workflow mutex |
-| Charge runs once per workflow | Worker restart or replay | Temporal records the completed activity; replay does not re-run it |
-| Gateway deduplicates by key | An attempt that charged but whose completion was lost, then retried (possibly concurrently) | Atomic check-and-insert keyed by order ID in the simulated gateway |
+| The charge is scheduled once per order | Workflow replay after a worker restart | A completed activity's result is in the history. Replay reads it and does not run the activity again. |
+| Gateway deduplicates by key | A retried attempt. Activities are at-least-once: an attempt whose completion was not recorded (crash, lost response, timeout) runs again, possibly while the first is still running. | Atomic check-and-insert keyed by order ID in the simulated gateway |
 
-The simulated gateway keeps its keys in worker memory. That covers retries and concurrent attempts within one process, but not a worker crash between the gateway call and Temporal recording the result. **Production:** a real provider stores idempotency keys durably, which closes that window.
+**Limit of the simulation.** The last layer is only as durable as the gateway's key store, and the simulated gateway keeps its keys in the memory of one worker process. Within that process a retried or concurrent attempt creates no second charge (tested with 50 concurrent calls). If the worker crashes after the gateway call and before Temporal records the result, or the retry runs in a second worker process, the key is not there and the retry charges again. With this gateway the system does not guarantee at most one charge across worker crashes or several workers. **Production:** a real provider stores idempotency keys durably, which is what makes the retry safe.
 
 **Recovery.**
 
 - **A paid order keeps its seats.** They stay held by the order, and only the order can release them, so `Book` can fail only for infrastructure reasons. It is idempotent and retried until it succeeds.
-- **Validation ends within 45 s.** With the worker down for longer, the order fails with "could not be validated in time" and releases its seats. Verified manually.
+- **The 45 s validation limit is enforced by the Temporal service**, so it runs out even with no worker. Acting on the result is workflow code and needs a worker. With the worker down for longer than 45 s, the order makes no progress until a worker returns; it then fails with "could not be validated in time" and releases its seats. Verified manually.
 - **Every failure path releases the seats:** expiry, three failed validations, the validation limit, and a failed charge (tested with a mocked activity, because the simulated gateway cannot fail a charge).
 - **Restarts.** The worker, the API and the dev server (started with `--db-filename`, so its state persists) can restart at any time.
 - **Production:** a void or refund step for a charge whose outcome is unknown.
@@ -223,7 +276,7 @@ In addition to push updates (§4) and payload encryption (§7):
 
 **Not implemented.** A sketch of how the design would grow.
 
-1. **Emit events from the workflow.** After each status change the order workflow runs a `PublishOrderEvent` activity, retried until it succeeds (at-least-once). Events carry `(orderId, version)` so consumers can drop duplicates and stale events.
+1. **Emit events from the workflow.** After each status change the order workflow runs a `PublishOrderEvent` activity, retried until it succeeds (at-least-once). Each event carries the order ID and a dedicated per-order event sequence number, so consumers can drop duplicates and out-of-order events. The existing `version` is not that number: it counts seat changes only, so payment, confirmation and expiry events would repeat it.
 2. **Push to browsers** over SSE, fanned out across API replicas with Redis Pub/Sub. Slow polling stays as a fallback.
 3. **Durable consumers** (notifications, analytics, fraud) read from Kafka, NATS JetStream or RabbitMQ.
 
@@ -255,7 +308,8 @@ This is evidence from repeated runs on the dev server, not proof. The server-sid
 | Limitation | Production improvement |
 |---|---|
 | The payment code is stored unencrypted in workflow history | Payload Codec + codec server |
-| The simulated gateway's idempotency store is in worker memory | A real provider's durable idempotency keys |
+| The simulated gateway's idempotency keys are in the memory of one worker process, so duplicate-charge protection does not survive a worker crash or span several workers (§3) | A real provider's durable idempotency keys |
+| An order and its flight are separate workflows with no transaction across them. They can disagree briefly, and for as long as no worker is running (§1). | Acceptable here: the order retries until they agree. A database transaction if inventory moves to Postgres. |
 | No void or refund step. The simulated charge cannot fail or have an unknown outcome. | A compensation step for an ambiguous charge |
 | An operator terminating an order workflow leaves its seats held; terminating a flight workflow loses its inventory | Hold leases in the ledger, or inventory in a database; restricted terminate permissions |
 | Reads need a running worker (503 otherwise) | A read model fed by events, or several workers |

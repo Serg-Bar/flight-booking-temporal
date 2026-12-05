@@ -64,7 +64,7 @@ Temporal is the only store. The flight list is seed data in code.
 
 | Option | Verdict |
 |---|---|
-| **Per-flight Temporal workflow** | **Chosen.** Temporal runs one handler at a time, so two orders cannot take the same seat. No extra infrastructure, one store, and the state is visible in the Temporal UI. The assignment lists seat inventory under "Business Rules Implemented by Temporal". |
+| **Per-flight Temporal workflow** | **Chosen.** The flight's Update handler never blocks, so each seat command runs to completion before the next one starts and two orders cannot take the same seat. No extra infrastructure, one store, and the state is visible in the Temporal UI. The assignment lists seat inventory under "Business Rules Implemented by Temporal". |
 | Postgres or SQLite | A sound alternative, but it adds a second store, a schema and setup steps, and the order workflow needs the same idempotency rules anyway. More to run and explain for no gain at this scale. |
 | In-memory map in the worker | Lost on restart while order workflows continue. Not correct. |
 
@@ -115,16 +115,16 @@ The seat-change handler, the payment handler and the expiry branch all follow it
 4. `Book` the seats. This is retried until it succeeds; nothing can take the seats, because only this order can release them.
 5. Status `CONFIRMED`, then a `SendConfirmation` activity that logs a message.
 
-**Why an order is charged at most once.** An idempotency key alone proves nothing unless something enforces it. The guarantee comes from four layers, each closing a different window:
+**How a duplicate charge is prevented.** An idempotency key alone proves nothing unless something enforces it. The protection comes from four layers, each closing a different window:
 
 | Layer | Closes this window | Enforced by |
 |---|---|---|
 | 1. One workflow per order | Two workflows charging the same order | The workflow ID is the order ID, with a reuse policy that rejects a second start |
 | 2. One accepted payment per order | Double-click or repeated `POST /payment` | The payment handler changes the status under the mutex; a second submission sees `PAYMENT_PROCESSING` and is rejected with 409 |
-| 3. Charge runs once per workflow | Worker restart or replay re-running the charge | Temporal records the completed activity's result in history; replay reuses it and never calls the gateway again |
+| 3. Charge is scheduled once per workflow | Replay after a worker restart re-running a completed charge | Temporal records the completed activity's result in history; replay reuses it and never calls the gateway again |
 | 4. Gateway deduplicates by key | An attempt that charged but whose completion was never recorded (timeout, or the worker died after the call), followed by a retry. After a timeout the two attempts can even run at the same time. | The simulated gateway does an atomic check-and-insert on a map keyed by order ID, under a `sync.Mutex`. A repeat returns the original charge ID and creates no new charge. |
 
-**What layer 4 does not cover in the simulation.** Its map lives in worker memory. It covers retries and concurrent attempts within one worker process, but not a worker crash in the narrow window between the gateway call and the completion being recorded. A real provider stores idempotency keys durably on its side, which closes that window. The README states this limitation. A test asserts that concurrent and repeated charges with one key produce exactly one charge.
+**What layer 4 does not cover in the simulation.** Its map lives in worker memory. It covers retries and concurrent attempts within one worker process, but not a worker crash between the gateway call and the completion being recorded, and not a retry that runs in a second worker process. So the simulation does not guarantee at most one charge across worker crashes or several workers. A real provider stores idempotency keys durably on its side, which closes that window. The README states this limitation. A test asserts that concurrent and repeated charges with one key produce exactly one charge.
 
 ### 2.3 REST API
 
