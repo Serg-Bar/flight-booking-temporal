@@ -86,7 +86,7 @@ Temporal is the only store. The flight list is seed data in code.
 
   Duplicates therefore always get the same answer, and an old command can never overwrite newer state. The cost is one small record per order.
 - The order workflow reaches the flight workflow through an activity, because a workflow cannot send an Update to another workflow directly. The activity retries until it gets a definite answer; "seat taken" is a normal result, not an error to retry.
-- **Continue-as-new** once a run has handled at least 500 commands (the count is checked after each workflow task, which can deliver several). Temporal terminates a workflow run at 2,000 Updates, so a long-lived flight workflow must hand its state to a fresh run. This is about ten lines because the handlers never block.
+- **Continue-as-new** once a run has handled at least 500 commands (the count is checked after each workflow task, which can deliver several). Temporal limits a workflow run to 2,000 Updates, so a long-lived flight workflow must hand its state to a fresh run. This is about ten lines because the handlers never block.
 - The seat rules live in a plain Go type (`Ledger`) that the workflow wraps. That is for testability, not abstraction: the rules can be tested without Temporal.
 
 ### 2.2 Order workflow
@@ -105,7 +105,7 @@ Temporal is the only store. The flight list is seed data in code.
 
 The seat-change handler, the payment handler and the expiry branch all follow it. That is the whole concurrency model.
 
-**Timer.** The workflow waits until a stored deadline. A seat change moves the deadline; no timers are cancelled or re-created. On expiry the workflow releases the seats and ends as `EXPIRED`.
+**Timer.** The workflow waits until a stored deadline. A seat change moves the deadline and the loop starts a new wait; no timer is cancelled, and an old one that fires later changes nothing. On expiry the workflow releases the seats and ends as `EXPIRED`.
 
 **Payment sequence** (runs in the main workflow after payment is accepted):
 
@@ -212,7 +212,7 @@ One uncertainty: I have not confirmed how the test environment holds an activity
 | Seats stay held during payment; book after charge with unlimited retries | A paid order must always get its seats. |
 | Charge idempotency key | Prevents a double charge on retry. |
 | Overall limit on the payment activity | One line. Without it "processing" has no upper bound when the queue is slow. |
-| Continue-as-new in the flight workflow | Temporal terminates a run at 2,000 Updates. A reviewer who knows Temporal will look for this. |
+| Continue-as-new in the flight workflow | Temporal limits a run to 2,000 Updates. A reviewer who knows Temporal will look for this. |
 | `--db-filename` | One flag. |
 
 ---
@@ -220,7 +220,7 @@ One uncertainty: I have not confirmed how the test environment holds an activity
 ## 5. Limitations and future improvements (for the README)
 
 - **Payment code in workflow history.** It is stored unencrypted and visible in the Temporal UI. Production fix: a Payload Codec.
-- **Terminated workflows.** If an operator terminates an order workflow, its seats stay held. If a flight workflow is terminated, its inventory is lost. Production fix: hold leases, or inventory in a database.
+- **Terminated workflows.** If an operator terminates an order workflow, its seats stay held. If a flight workflow is terminated, its inventory is lost. Production fix: hold leases that cannot lapse during payment or while a charge outcome is unknown, or inventory in a database.
 - **No payment progress detail.** The UI does not show which attempt is running.
 - **Ambiguous charge.** A real gateway can time out after charging. Production fix: a void or refund step.
 - **Duplicate "create order" requests** create an extra empty order that expires.
