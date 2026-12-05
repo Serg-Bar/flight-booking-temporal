@@ -615,7 +615,7 @@ Errors cross three boundaries, and each has one translation point.
 | `InvalidState` | `*StateError` | 409 `invalid_state` | Definite no; the order moved on |
 | `InvalidSeats`, `InvalidCode`, bad input | `*InputError` | 422 `invalid_input` | Definite no; fix the request |
 | Update ran out of time | `ErrTimeout` | 504 `timeout` | **Unknown.** Read the order. |
-| Temporal unreachable; a Query with no worker | `ErrUnavailable` | 503 `unavailable` | Try again |
+| Temporal unreachable; a Query not answered within 5 s, as with no worker ([`service.go:130`](../internal/api/service.go#L130)) | `ErrUnavailable` | 503 `unavailable` | Try again |
 | Anything else | (unchanged) | 500 `internal` | Logged on the server |
 
 Two details worth knowing:
@@ -744,6 +744,8 @@ Tests are layered so that each rule is checked at the cheapest level that can ch
 
 **How the order workflow tests fake the inventory.** They register the real activity type and replace its behaviour with a real `Ledger` behind a lock ([`workflow_test.go:28-43`](../internal/order/workflow_test.go#L28), [`81-89`](../internal/order/workflow_test.go#L81)). The seat rules in those tests are therefore the production rules. `slowCommand` delays one chosen command on the workflow clock, which is how a seat change is kept "in flight" while a timer fires.
 
+**Why the 10-second payment timeout is tested end to end.** The test environment does not enforce activity timeouts on the workflow clock, so a mocked slow attempt never times out there. [`TestPaymentAttemptTimeout`](../e2e/e2e_test.go#L390) uses three real hung attempts against a real server instead; that one test takes about 35 s.
+
 **Two guards that must not be weakened.**
 
 - [`TestSeatRace`](../e2e/e2e_test.go#L243) fails if any of the 20 requests gets 504 or 503 ([lines 279-281](../e2e/e2e_test.go#L279)), requires exactly 1 success and 19 conflicts, and then checks the ledger and every order. A return of the stall fails this test.
@@ -814,7 +816,7 @@ The source of truth for an order is a Temporal Query, which cannot be subscribed
 
 - A real provider with durable idempotency keys is what makes a retried charge safe. The simulated gateway's keys live in one process.
 - A charge whose outcome is unknown needs reconciliation before any decision. The workflow would first ask the provider what happened to that idempotency key (or wait for its notification). Only then can it choose: if the charge exists, book the seats, or void or refund it if they can no longer be booked; if it does not exist, retry or release the seats. Releasing seats or refunding on a guess can leave a paying customer without seats, or return money that was never taken. None of this exists today: if all five charge attempts fail, the order fails and releases its seats without knowing whether the provider charged.
-- A worker crash during validation uses one of the three attempts. Counting only real declines would need a workflow-level loop instead of the activity retry policy.
+- A worker crash during validation uses one of the three attempts. Counting only real declines would need a workflow-level loop instead of the activity retry policy. The same choice is why the page cannot show "attempt 2 of 3": workflow code cannot see a running activity's attempt number.
 
 ### Operations
 
