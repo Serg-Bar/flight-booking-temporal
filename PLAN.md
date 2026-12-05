@@ -25,9 +25,11 @@
 
 - A seat is never held or booked by two orders.
 - A seat change is all-or-nothing.
-- Every way an order ends releases its seats or books them.
+- Every handled way an order ends releases its seats or books them.
 - An order is charged at most once.
 - Retried and duplicated operations do not corrupt state.
+
+These are design goals. Where the implementation does not fully meet one (a forcibly terminated workflow, the simulated gateway's in-memory keys), §2.2 and §5 say so.
 
 **Assumptions** (stated in the README):
 
@@ -56,7 +58,7 @@ Browser (React)  ──REST + adaptive polling──►  API server (Go)
                                          └─ Activities       inventory calls, payment, confirmation
 ```
 
-Temporal is the only store. The flight list is seed data in code.
+Temporal is the only durable application state store. The simulated payment gateway keeps non-durable state in worker memory. The flight list is seed data in code.
 
 ### 2.1 Seat inventory: one small workflow per flight
 
@@ -112,7 +114,7 @@ The seat-change handler, the payment handler and the expiry branch all follow it
 1. `ValidatePaymentCode` activity: 10 s Start-To-Close timeout, retry policy with 3 attempts, 45 s overall limit. The 15% failure is injected here.
 2. All attempts failed: release seats, status `FAILED`, reason "Payment could not be validated after 3 attempts".
 3. Success: `ChargePayment` activity with the order ID as idempotency key (simulated, always succeeds). If it did fail, the order fails and the seats are released.
-4. `Book` the seats. This is retried until it succeeds; nothing can take the seats, because only this order can release them.
+4. `Book` the seats. This is retried with no attempt limit; nothing can take the seats, because only this order can release them.
 5. Status `CONFIRMED`, then a `SendConfirmation` activity that logs a message.
 
 **How a duplicate charge is prevented.** An idempotency key alone proves nothing unless something enforces it. The protection comes from four layers, each closing a different window:
@@ -225,7 +227,7 @@ One uncertainty: I have not confirmed how the test environment holds an activity
 - **Ambiguous charge.** A real gateway can time out after charging. Production fix: reconcile the outcome with the provider first, then void, refund or release the seats.
 - **Duplicate "create order" requests** create an extra empty order that expires.
 - **Reads need a worker.** Status and seat-map queries fail while no worker is running.
-- **Scale.** One workflow per flight handles commands one at a time. That is fine here; a busy flight at airline scale would need a database.
+- **Scale.** One workflow per flight handles commands one at a time. That is fine here. At higher scale, measured throughput, query requirements, data retention or operational constraints would decide whether inventory moves to a transactional database.
 - **Possible additions:** server-sent events instead of polling, order cancellation, authentication, docker-compose.
 
 ---
@@ -251,7 +253,7 @@ Total: about 13 hours.
 - Why Redis Pub/Sub, Kafka, RabbitMQ and other messaging infrastructure were left out.
 - How the system could become event-driven at production scale (SSE, Redis Pub/Sub, a durable broker), and how a Transactional Outbox would make event delivery reliable.
 - How concurrency, race conditions, idempotency, duplicate payments and failure recovery are handled.
-- Why Temporal is the only store, and why seat inventory is a per-flight workflow.
+- Why Temporal is the durable state store, and why seat inventory is a per-flight workflow.
 - Known limitations, scalability, and production improvements.
 - Which decisions were made deliberately to avoid overengineering (KISS, YAGNI).
 

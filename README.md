@@ -174,19 +174,19 @@ Seat rules are tested in plain Go, each workflow in Temporal's test environment 
 
 Each decision states what is **implemented** and its trade-off; work that is not implemented is marked **Production**. The full reasoning is in [docs/code-walkthrough.md](docs/code-walkthrough.md).
 
-### 1. Temporal is the only store; seat inventory is a per-flight workflow
+### 1. Temporal as the durable state store; seat inventory as a per-flight workflow
 
-**Implemented.** There is no application database. Each order's state lives in its `OrderWorkflow`; each flight's seats live in a long-running `FlightWorkflow` (an entity workflow) that wraps a plain Go `Ledger`. The assignment lists seat inventory under "business rules implemented by Temporal" and names entity workflows as an option.
+**Implemented.** Temporal is the only durable application state store in the current implementation; there is no application database. The simulated payment gateway keeps separate, non-durable state in worker memory (§3). Each order's state lives in its `OrderWorkflow`; each flight's seats live in a long-running `FlightWorkflow` (an entity workflow) that wraps a plain Go `Ledger`. The assignment lists seat inventory under "business rules implemented by Temporal" and names entity workflows as an option.
 
 **Why seat commands cannot interleave.** Workflow code runs one coroutine at a time and switches only where one blocks. The flight's Update handler never blocks: it applies the command to the in-memory `Ledger` and returns. Each seat command therefore runs to completion before the next one starts, which prevents double booking without locks or transactions.
 
-**Consistency between the two workflows.** An order and its flight have no transaction across them, so they can disagree: a seat is held in the ledger shortly before the order records it. The order closes each gap by retrying its idempotent inventory command until the flight answers. A gap is short while a worker is running and lasts as long as the outage when none is.
+**Consistency between the two workflows.** An order and its flight have no transaction across them, so they can disagree: a seat is held in the ledger shortly before the order records it. The system is designed to converge: the order retries its idempotent inventory command until the flight answers. That holds only while Temporal and a worker are available and both workflows can keep executing, and there is no guaranteed upper bound on how long it takes.
 
 **Trade-offs.**
 
 - A flight's commands are processed serially: ample here, a bottleneck for a very busy flight.
 - Temporal limits a workflow run to 2,000 Updates, so the flight workflow continues-as-new after at least 500 commands, carrying its ledger. Tested with a budget of 5 under concurrent load.
-- At airline scale I would use a database. [What that change would touch and what it would not fix](docs/code-walkthrough.md#8-could-postgresql-replace-the-inventory) is in the walkthrough.
+- At higher scale, I would evaluate whether measured throughput, query requirements, data retention, or operational constraints justify moving inventory to a transactional database such as PostgreSQL. [What that change would touch and what it would not fix](docs/code-walkthrough.md#8-could-postgresql-replace-the-inventory) is in the walkthrough.
 
 ### 2. Concurrency and idempotency
 
@@ -206,7 +206,7 @@ Each decision states what is **implemented** and its trade-off; work that is not
 1. The hold timer stops, so seats do not expire mid-payment.
 2. `ValidatePayment`: 10 s per attempt, 3 attempts. A 45 s limit covers validation as a whole, including any wait for a worker. It is not a limit on the order.
 3. `ChargePayment`, with the order ID as idempotency key.
-4. `Book` the seats, retried until it succeeds. Only the order can release its holds, so a paid order keeps its seats.
+4. `Book` the seats, retried with no attempt limit. Only the order can release its holds, so a paid order keeps its seats.
 5. `CONFIRMED`, then a best-effort confirmation.
 
 **Duplicate-charge protection** has four layers:
@@ -218,7 +218,7 @@ Each decision states what is **implemented** and its trade-off; work that is not
 
 **Limit of the simulation.** The last layer is only as durable as the gateway's key store, and the simulated gateway keeps its keys in the memory of one worker process. If the worker crashes after the gateway call and before Temporal records the result, or the retry runs in a second worker, the retry charges again. With this gateway the system does not guarantee at most one charge across worker crashes or several workers. **Production:** a provider that stores idempotency keys durably. A charge whose outcome is still unknown must first be reconciled with the provider; only then can the order decide to void, refund or release the seats.
 
-**Recovery.** Every failure path releases the seats: expiry, three failed validations, the validation limit, and a failed charge. The Temporal service enforces the 45 s limit even with no worker; acting on it needs one (see "Worker crash" in the demo script).
+**Recovery.** All explicitly handled business failure paths release the seats through the inventory activity: expiry, three failed validations, the validation limit, and a failed charge. The release needs workflow execution to resume, so it waits for a worker; the Temporal service enforces the 45 s limit even without one. Known exceptions: a forcibly terminated workflow and an unexpected terminal failure release nothing.
 
 ### 4. Real-time updates: adaptive polling and a local countdown
 
@@ -270,7 +270,7 @@ In addition to those stated above: serial processing per flight (§1), the unenc
 | Limitation | Production improvement |
 |---|---|
 | The simulated gateway keeps idempotency keys in one worker's memory, so duplicate-charge protection does not survive a worker crash or span several workers. An unknown charge outcome is not reconciled. (§3) | A provider's durable idempotency keys; reconciliation with the provider before deciding to void, refund or release seats |
-| An order and its flight can disagree briefly, and for as long as no worker is running (§1) | Acceptable here. Moving inventory to PostgreSQL alone would not change it: the database and the workflow history still commit separately, so the idempotent command and the retry stay. |
+| An order and its flight can disagree, with no guaranteed bound on how long (§1) | Acceptable here. Moving inventory to PostgreSQL alone would not change it: the database and the workflow history still commit separately, so the idempotent command and the retry stay. |
 | Terminating an order workflow leaves its seats held; terminating a flight workflow loses its inventory | Hold leases that the order renews or pins once payment is accepted, so a hold cannot lapse during payment or while a charge outcome is unknown. Restricted terminate permissions. |
 | The ledger keeps one record per order and passes them all to each new run, so Temporal's payload size limit caps the orders per flight | Prune closed orders' records, but only with a retention period or a fence that still refuses a late command. Dropping a record outright would let a stale `hold` re-hold seats for a finished order. |
 | Reads need a running worker (503 otherwise). A finished order is readable only until the namespace's retention period removes it (24 h on the dev server). | A read model fed by events; a system of record for bookings |

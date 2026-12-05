@@ -31,7 +31,7 @@ Three processes and a browser:
 | API | [`cmd/api/main.go`](../cmd/api/main.go) | Stateless HTTP server. Translates REST calls into Temporal start, Update and Query calls. |
 | Web app | [`web/src/main.tsx`](../web/src/main.tsx) | React app. Polls the API and shows a local countdown. |
 
-There is no application database, so there is nothing extra to run. A single store does not remove inconsistency, though: the two kinds of workflow below are independent, can disagree for a while, and are brought back into agreement only by the order's own retries ([section 4](#what-temporal-guarantees-and-what-it-does-not)). Two kinds of workflow hold all state:
+Temporal is the only durable application state store, so there is no database to run. The simulated payment gateway keeps separate, non-durable state in worker memory. A single store does not remove inconsistency, though: the two kinds of workflow below are independent, can disagree for a while, and are brought back into agreement only by the order's own retries ([section 4](#what-temporal-guarantees-and-what-it-does-not)). Two kinds of workflow hold all durable state:
 
 - **`OrderWorkflow`**, one per order, ID `order-<uuid>`. It runs the order from creation to a terminal status.
 - **`FlightWorkflow`**, one per flight, ID `flight-<id>`. It never ends; it holds the flight's seat inventory.
@@ -771,7 +771,7 @@ Everything in this section is **not implemented**. The README has the full limit
 
 | Alternative | Why not here |
 |---|---|
-| PostgreSQL with transactions or row locks | A sound choice at scale ([section 8](#8-could-postgresql-replace-the-inventory)). Here it adds a second store, a schema and migrations, and the order workflow would need the same idempotency rules anyway. |
+| PostgreSQL with transactions or row locks | A sound choice where measured throughput, query needs, retention or operations justify it ([section 8](#8-could-postgresql-replace-the-inventory)). Here it adds a second store, a schema and migrations, and the order workflow would need the same idempotency rules anyway. |
 | An in-memory map in the worker | Lost on restart while the order workflows carry on. Not correct. |
 | Signals with reply signals | Needs a hand-written request/response protocol. Updates give a synchronous answer and validators. |
 
