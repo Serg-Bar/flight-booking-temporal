@@ -108,7 +108,7 @@ Environment variables; the defaults follow the assignment.
 
 ## Application walkthrough
 
-The grey and orange seats belong to other orders.
+Seats marked with a cross (booked) or a clock (held, shown to customers as "temporarily unavailable") belong to other orders.
 
 | Seats reserved, hold timer running | Booking confirmed |
 |---|---|
@@ -116,7 +116,7 @@ The grey and orange seats belong to other orders.
 | **Payment failed after three attempts** (code `00000`) | **Reservation expired, seats released** (`HOLD_DURATION=30s`) |
 | ![Payment failed with the reason and the seats released](docs/screenshots/06-payment-failed.png) | ![Reservation expired with the seats released](docs/screenshots/07-reservation-expired.png) |
 
-The confirmed order in the Temporal UI: one `OrderWorkflow` run with its two Updates (`setSeats`, `submitPayment`), its activities and its timers.
+A confirmed order in the Temporal UI: one `OrderWorkflow` run with its two Updates (`setSeats`, `submitPayment`), its activities and its timers.
 
 ![Temporal UI timeline of a completed OrderWorkflow](docs/screenshots/09-temporal-order-workflow.png)
 
@@ -160,7 +160,7 @@ Code references and the full reasoning are in the [walkthrough](docs/code-walkth
 
 **Continue-as-new.** Temporal limits a run to 2,000 Updates, so the flight workflow continues as new after at least 500 commands, carrying its ledger. Tested with a budget of 5 under concurrent load. *Trade-off:* the payload size limit bounds the ledger.
 
-**Adaptive polling.** The browser polls every 5 s before payment, every 1 s during payment or while an outcome is unknown, and stops at a terminal status. The countdown runs locally from the server's `expiresAt`; the workflow's timer does the expiring. A Temporal Query cannot be subscribed to, so SSE or WebSockets would still poll Temporal on the server or need an event pipeline. *Trade-off:* up to 5 s of delay for a change the client did not cause.
+**Adaptive polling.** The browser polls every 5 s before payment, every 1 s during payment or while an outcome is unknown, and stops at a terminal status. After a failed or expired order the seat map keeps refreshing until it shows the released seats as free, because the order reports its status slightly before the flight frees them. The countdown runs locally from the server's `expiresAt`; the workflow's timer does the expiring. A Temporal Query cannot be subscribed to, so SSE or WebSockets would still poll Temporal on the server or need an event pipeline. *Trade-off:* up to 5 s of delay for a change the client did not cause.
 
 ## Testing and verification
 
@@ -169,7 +169,7 @@ make test   # Go vet + unit/workflow/API tests with -race, frontend tests and ty
 make e2e    # end-to-end against a real dev server started by the test (~45 s)
 ```
 
-**Automated, on the final code:** 38 Go tests, 13 frontend tests and 6 end-to-end tests pass, also from a clean copy of the repository. The end-to-end suite passed 19 of 19 full runs, and the seat-race test 240 of 240 runs under heavy parallel load. Eight deliberate bugs, introduced one at a time in a scratch copy, were each caught by at least one test. These are results of repeated runs, not a guarantee.
+**Automated, on the final code:** 38 Go tests, 22 frontend tests and 6 end-to-end tests pass, also from a clean copy of the repository. The end-to-end suite passed 19 of 19 full runs, and the seat-race test 240 of 240 runs under heavy parallel load. Eight deliberate bugs, introduced one at a time in a scratch copy, were each caught by at least one test. These are results of repeated runs, not a guarantee.
 
 - **Business rules:** in the ledger tests a conflict changes nothing, and duplicate and stale commands are harmless.
 - **Concurrency:** the hold timer fires while a seat change is in flight (`TestTimerFiresWhileSeatChangeInFlight`); queued seat changes and second payments are refused while paying (`TestRequestsQueuedBehindSeatChange`); 20 concurrent requests for the same seats leave exactly one holder, with a continue-as-new on the way (e2e `TestSeatRace`).

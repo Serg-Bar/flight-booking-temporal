@@ -240,9 +240,12 @@ Three functions shared by the commands and the end-to-end tests: [`Dial`](../int
 |---|---|
 | [`api.ts`](../web/src/api.ts) | Typed `fetch` wrapper, `ApiError`, and [`outcomeUnknown`](../web/src/api.ts#L58): any error that is not a 4xx may still have been applied. |
 | [`polling.ts`](../web/src/polling.ts) | Pure functions: poll interval per status, countdown arithmetic with clock-skew correction. Kept free of React so they can be unit tested. |
+| [`seats.ts`](../web/src/seats.ts) | Pure functions: how one seat is shown (state, label, whether it can be toggled) and whether the map still shows this order's hold. |
 | [`hooks.ts`](../web/src/hooks.ts) | `useOrder` (polling + one refetch just after expiry), `useSeats`, `useCountdown`. |
 | [`App.tsx`](../web/src/App.tsx) | Flight list; keeps the current order in the URL hash so a reload returns to it. |
-| [`OrderView.tsx`](../web/src/OrderView.tsx) | Seat map, countdown, payment form, messages. Two mutations: hold seats, pay. |
+| [`OrderView.tsx`](../web/src/OrderView.tsx) | The order page: status panel, countdown, payment form, notices. Two mutations: hold seats, pay. |
+| [`SeatMap.tsx`](../web/src/SeatMap.tsx) | The cabin as an ARIA grid with arrow-key navigation, and the legend. |
+| [`icons.tsx`](../web/src/icons.tsx) | Inline SVG icons, so no icon dependency is needed. |
 
 Server state lives in TanStack Query's cache; only UI state (selected seats, typed code, messages) is in `useState`. The TypeScript types and the list of terminal statuses are written by hand to match the Go types ([`polling.ts:4`](../web/src/polling.ts#L4) mirrors [`types.go:24`](../internal/order/types.go#L24)); nothing generates or checks that match.
 
@@ -330,7 +333,7 @@ if version != o.version && !slices.Equal(seats, o.seats) {
 }
 ```
 
-`version` counts applied seat changes. The browser sends the version it last saw ([`OrderView.tsx:75`](../web/src/OrderView.tsx#L75)). Without this check a delayed or duplicated request could undo a newer selection and restart the timer.
+`version` counts applied seat changes. The browser sends the version it last saw ([`OrderView.tsx:99`](../web/src/OrderView.tsx#L99)). Without this check a delayed or duplicated request could undo a newer selection and restart the timer.
 
 ### E. Successful payment, and F. failed payment
 
@@ -441,7 +444,9 @@ sequenceDiagram
 
 Without the mutex the main loop would expire the order and send `release` while the `hold` was still in flight, and the handler would then set `SEATS_HELD` on an expired order. [`TestTimerFiresWhileSeatChangeInFlight`](../internal/order/workflow_test.go#L300) covers both outcomes of the slow change (success and conflict).
 
-The browser does not decide expiry. It shows a countdown from `expiresAt` corrected by `serverTime` ([`polling.ts:40`](../web/src/polling.ts#L40)) and refetches once, 750 ms after the expected expiry ([`hooks.ts:22-27`](../web/src/hooks.ts#L22)).
+The browser does not decide expiry. It shows a countdown from `expiresAt` corrected by `serverTime` ([`polling.ts:51`](../web/src/polling.ts#L51)) and refetches once, 750 ms after the expected expiry ([`hooks.ts:23-28`](../web/src/hooks.ts#L23)).
+
+A failed or expired order reports its status slightly before the flight workflow frees its seats, so a single seat-map refresh at that moment can still show them as held. The seat map is therefore refreshed every second after the order ends for as long as it still shows this order holding a seat ([`polling.ts:41`](../web/src/polling.ts#L41)).
 
 ### H. Worker crash and recovery
 
@@ -623,7 +628,7 @@ Two details worth knowing:
 - The SDK reports an Update timeout with its own type, which does not unwrap to `context.DeadlineExceeded` ([`service.go:154-160`](../internal/api/service.go#L154)). An earlier version missed it and returned 500. `TestTranslate` now checks the mapping against the SDK's real error values.
 - An Update cannot reach a finished workflow, so the server says "not found". [`update`](../internal/api/service.go#L117) then reads the status and answers "the order is already CONFIRMED" (409) instead of a misleading 404.
 
-**API → browser.** [`outcomeUnknown`](../web/src/api.ts#L58) splits errors in two: a 4xx is a definite refusal and is shown; anything else may have been applied, so the page shows a neutral notice, polls every second ([`polling.ts:19`](../web/src/polling.ts#L19)) and clears the notice once the order's status or version changes ([`OrderView.tsx:43-45`](../web/src/OrderView.tsx#L43)).
+**API → browser.** [`outcomeUnknown`](../web/src/api.ts#L58) splits errors in two: a 4xx is a definite refusal and is shown; anything else may have been applied, so the page shows a neutral notice, polls every second ([`polling.ts:19`](../web/src/polling.ts#L19)) and clears the notice once the order's status or version changes ([`OrderView.tsx:67-70`](../web/src/OrderView.tsx#L67)).
 
 **Inside the workflow.** Three kinds of activity failure are handled differently: inventory commands have no attempt limit; validation failure is a business outcome (`FAILED`, seats released); a confirmation that cannot be sent is logged and ignored. The one compensation is `release`. There is no reconciliation or refund step for a charge whose outcome is unknown ([section 11](#payment)).
 
@@ -699,7 +704,7 @@ So the swap is moderate and contained, and the reason is the `Ledger`'s isolatio
 Deliberate choices:
 
 - **Input rules are checked twice,** in the API and again in the workflow, because the API is not the only possible client of a workflow. The check is shared (`order.ValidCode`, `order.MaxSeatsPerOrder`); the messages are repeated ([`handlers.go:169`](../internal/api/handlers.go#L169), [`workflow.go:214`](../internal/order/workflow.go#L214)).
-- **The state machine is plain conditionals.** Adding an order status means editing the guards, the snapshot, the TypeScript union and the label map. That is acceptable for six statuses, and the compiler catches the TypeScript side through `Record<Order['status'], string>` ([`OrderView.tsx:7`](../web/src/OrderView.tsx#L7)).
+- **The state machine is plain conditionals.** Adding an order status means editing the guards, the snapshot, the TypeScript union and the label map. That is acceptable for six statuses, and the compiler catches the TypeScript side through the `Record<OrderStatus, …>` of status texts ([`OrderView.tsx:12`](../web/src/OrderView.tsx#L12)).
 - **No framework:** standard library HTTP, no ORM, no DI container, no code generation, one task queue.
 
 Known blemishes, none of which affects behaviour:
@@ -725,7 +730,7 @@ Tests are layered so that each rule is checked at the cheapest level that can ch
 | Order workflow | [`order/workflow_test.go`](../internal/order/workflow_test.go) | 15 | Every status transition, timer behaviour, and the interleavings in section 4. Temporal's test environment with time skipping: a 15-minute hold runs in milliseconds. |
 | Gateway | [`gateway_test.go`](../internal/payment/gateway_test.go) | 4 | 50 concurrent charges with one key create one charge; the failure rate over 20,000 calls. |
 | API | [`handlers_test.go`](../internal/api/handlers_test.go), [`service_test.go`](../internal/api/service_test.go) | 9 | Status codes, validation before Temporal, error translation against real SDK error values. |
-| Frontend | [`polling.test.ts`](../web/src/polling.test.ts), [`api.test.ts`](../web/src/api.test.ts) | 13 | Poll intervals, countdown arithmetic, "outcome unknown", the version sent with a seat change. |
+| Frontend | [`polling.test.ts`](../web/src/polling.test.ts), [`api.test.ts`](../web/src/api.test.ts), [`seats.test.ts`](../web/src/seats.test.ts) | 22 | Poll intervals (including the seat map after the order ends), countdown arithmetic, "outcome unknown", the version sent with a seat change, how each seat is shown and labelled. |
 | End to end | [`e2e/e2e_test.go`](../e2e/e2e_test.go) | 6 | The real worker and API against a real dev server, including the 20-request race and real 10-second timeouts. |
 
 **How the order workflow tests fake the inventory.** They register the real activity type and replace its behaviour with a real `Ledger` behind a lock ([`workflow_test.go:28-43`](../internal/order/workflow_test.go#L28), [`81-89`](../internal/order/workflow_test.go#L81)). The seat rules in those tests are therefore the production rules. `slowCommand` delays one chosen command on the workflow clock, which is how a seat change is kept "in flight" while a timer fires.

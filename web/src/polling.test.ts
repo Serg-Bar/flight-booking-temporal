@@ -28,6 +28,16 @@ describe('seatPollInterval', () => {
     expect(seatPollInterval('PAYMENT_PROCESSING')).toBe(false);
     expect(seatPollInterval('CONFIRMED')).toBe(false);
   });
+  it('keeps refreshing after the order ends while the map still shows its hold', () => {
+    for (const s of ['CONFIRMED', 'FAILED', 'EXPIRED'] as const) {
+      expect(seatPollInterval(s, true)).toBe(1000);
+      expect(seatPollInterval(s, false)).toBe(false);
+    }
+  });
+  it('does not treat the order’s own hold as stale while it is still open', () => {
+    expect(seatPollInterval('PAYMENT_PROCESSING', true)).toBe(false);
+    expect(seatPollInterval('SEATS_HELD', true)).toBe(5000);
+  });
 });
 
 describe('remainingMs', () => {

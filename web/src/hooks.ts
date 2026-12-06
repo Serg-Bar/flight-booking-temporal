@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api, ApiError, type Order, type OrderStatus } from './api';
 import { orderPollInterval, remainingMs, seatPollInterval } from './polling';
+import { showsOwnHold } from './seats';
 
 /**
  * The order, polled at a rate that depends on its status (see orderPollInterval).
@@ -29,11 +30,15 @@ export function useOrder(orderId: string, awaitingOutcome = false) {
   return query;
 }
 
+/**
+ * The flight's seat map as this order sees it (see seatPollInterval). After the
+ * order ends, the map is refreshed until it no longer shows the order holding seats.
+ */
 export function useSeats(flightId: string, orderId: string, status?: OrderStatus) {
   return useQuery({
     queryKey: ['seats', flightId, orderId],
     queryFn: () => api.seats(flightId, orderId),
-    refetchInterval: seatPollInterval(status),
+    refetchInterval: (q) => seatPollInterval(status, showsOwnHold(q.state.data)),
   });
 }
 

@@ -28,9 +28,20 @@ export function orderPollInterval(status?: OrderStatus, awaitingOutcome = false)
   }
 }
 
-/** The seat map refreshes only while seats can still be chosen. */
-export function seatPollInterval(status?: OrderStatus): number | false {
-  return status === 'PENDING' || status === 'SEATS_HELD' ? 5000 : false;
+/**
+ * How often to refresh the seat map, in ms, or false to stop.
+ *
+ * - Pending or seats held: every 5 s, to show other customers' seats.
+ * - Terminal, and the map still shows this order holding seats: every second.
+ *   A failed or expired order reports its status slightly before the flight
+ *   frees its seats, so one refresh at that moment can still see them held.
+ *   Without this the map would keep showing released seats as held.
+ * - Otherwise: never; the seats can no longer change for this order.
+ */
+export function seatPollInterval(status?: OrderStatus, mapShowsOwnHold = false): number | false {
+  if (status === 'PENDING' || status === 'SEATS_HELD') return 5000;
+  if (isTerminal(status) && mapShowsOwnHold) return 1000;
+  return false;
 }
 
 /**

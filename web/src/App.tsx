@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { api, type Flight } from './api';
-import { OrderView } from './OrderView';
+import { Icon } from './icons';
+import { Loading, Notice, OrderView } from './OrderView';
 
 interface Current {
   flightId: string;
@@ -41,42 +42,98 @@ export function App() {
   const flight = flights.data?.find((f) => f.id === current?.flightId);
 
   return (
-    <main>
-      <header>
-        <h1>✈ Flight Booking</h1>
+    <>
+      <header className="app-bar">
+        <div className="app-bar-inner">
+          <span className="brand">
+            <Icon name="plane" size={22} />
+            Flight Booking
+          </span>
+        </div>
       </header>
-      {flights.isError && <p className="error">Could not load flights: {flights.error.message}</p>}
-      {current && flight ? (
-        <OrderView key={current.orderId} flight={flight} orderId={current.orderId} onRestart={restart} />
-      ) : (
-        <FlightList flights={flights.data ?? []} onBook={(id) => create.mutate(id)} busy={create.isPending} />
-      )}
-      {create.isError && <p className="error">Could not create the order: {create.error.message}</p>}
-    </main>
+      <main>
+        {flights.isError && (
+          <section className="panel narrow">
+            <Notice tone="warning" icon="offline" title="Flights unavailable" role="alert">
+              The flight list could not be loaded. Try again in a moment.
+            </Notice>
+            <div className="button-row">
+              <button className="button" onClick={() => void flights.refetch()} disabled={flights.isFetching}>
+                {flights.isFetching ? 'Retrying…' : 'Try again'}
+              </button>
+            </div>
+          </section>
+        )}
+        {flights.isPending && <Loading>Loading flights…</Loading>}
+        {flights.data &&
+          (current && flight ? (
+            <OrderView key={current.orderId} flight={flight} orderId={current.orderId} onRestart={restart} />
+          ) : (
+            <FlightList
+              flights={flights.data}
+              onBook={(id) => create.mutate(id)}
+              busyWith={create.isPending ? create.variables : undefined}
+              failed={create.isError}
+            />
+          ))}
+      </main>
+    </>
   );
 }
 
-function FlightList({ flights, onBook, busy }: { flights: Flight[]; onBook: (id: string) => void; busy: boolean }) {
+const day = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+
+function FlightList(props: { flights: Flight[]; onBook: (id: string) => void; busyWith?: string; failed: boolean }) {
   return (
-    <section className="panel">
-      <h2>Choose a flight</h2>
+    <section className="flight-list" aria-labelledby="flights-heading">
+      <h1 id="flights-heading">Choose a flight</h1>
+      <p className="muted lead">Pick a flight to choose your seats. Nothing is reserved until you select seats.</p>
+      {props.failed && (
+        <Notice tone="warning" icon="offline" title="Booking could not be started" role="alert">
+          The booking service did not answer. Try again in a moment.
+        </Notice>
+      )}
       <ul className="flights">
-        {flights.map((f) => (
-          <li key={f.id}>
-            <div>
-              <strong>
-                {f.from} → {f.to}
-              </strong>
-              <span className="muted">
-                {' '}
-                {f.id} · {new Date(f.departure).toLocaleString()}
-              </span>
-            </div>
-            <button disabled={busy} onClick={() => onBook(f.id)}>
-              Book
-            </button>
-          </li>
-        ))}
+        {props.flights.map((f) => {
+          const departs = new Date(f.departure);
+          return (
+            <li key={f.id} className="panel flight">
+              <div className="flight-route">
+                <strong>{f.from}</strong>
+                <Icon name="arrow" />
+                <span className="sr-only">to</span>
+                <strong>{f.to}</strong>
+              </div>
+              <dl className="flight-facts">
+                <div>
+                  <dt>Flight</dt>
+                  <dd>{f.id}</dd>
+                </div>
+                <div>
+                  <dt>Departs</dt>
+                  <dd>
+                    <time dateTime={f.departure}>
+                      {day.format(departs)}, {time.format(departs)}
+                    </time>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Cabin</dt>
+                  <dd>{f.rows * f.columns.length} seats</dd>
+                </div>
+              </dl>
+              <button
+                className="button"
+                disabled={props.busyWith !== undefined}
+                onClick={() => props.onBook(f.id)}
+                aria-label={`Book flight ${f.id}, ${f.from} to ${f.to}`}
+              >
+                {props.busyWith === f.id ? 'Starting…' : 'Book'}
+              </button>
+            </li>
+          );
+        })}
       </ul>
     </section>
   );
