@@ -14,7 +14,7 @@ Line numbers refer to the commit this document was written against. Everything d
 6. [Errors and recovery](#6-errors-and-recovery)
 7. [Design patterns: what is really there](#7-design-patterns-what-is-really-there)
 8. [Could PostgreSQL replace the inventory?](#8-could-postgresql-replace-the-inventory)
-9. [SOLID and clean code](#9-solid-and-clean-code)
+9. [Code quality notes](#9-code-quality-notes)
 10. [Testing strategy and gaps](#10-testing-strategy-and-gaps)
 11. [Limitations and production evolution](#11-limitations-and-production-evolution)
 
@@ -640,7 +640,6 @@ A pattern is listed as implemented only where the code has its defining structur
 | **Entity workflow / actor** | Implemented | `FlightWorkflow` is one long-lived addressable entity per flight that processes messages one at a time and owns its state. The standard Temporal answer to "many writers, one resource". Trade-off: one flight's commands are serial. |
 | **Single writer** | Implemented | See the ownership table. Removes cross-process locking. |
 | **State machine** | Implemented | [`Status`](../internal/order/types.go#L12) plus guards (`checkSeatChange`, `checkPayment`) plus transitions at [`workflow.go:151`](../internal/order/workflow.go#L151), [`178`](../internal/order/workflow.go#L178), [`230`](../internal/order/workflow.go#L230), [`277`](../internal/order/workflow.go#L277), [`289`](../internal/order/workflow.go#L289). Written as plain conditionals. |
-| **State pattern** (GoF: one type per state) | Absent | Six states and five transitions do not justify six types. Correctly not used. |
 | **Saga (orchestrated)** | Partial | The order workflow orchestrates hold → validate → charge → book across two owners and compensates with `release`. It is not a full saga: there is no compensation for the charge. |
 | **Idempotency** | Implemented | Five places: ledger records, Update IDs, gateway key, workflow ID policy, same-seats no-op. |
 | **Optimistic locking** | Implemented | Order `version` checked on every seat change. No lock is held between the browser's read and write. |
@@ -648,25 +647,16 @@ A pattern is listed as implemented only where the code has its defining structur
 | **Dependency injection** | Implemented, by hand | Constructors and struct fields: `NewHandler(svc, log)`, `TemporalService{Client}`, `Activities{Gateway}`, `NewWorker(c, queue, gateway)`. No container. |
 | **Dependency inversion** | Partial | Only at [`api.Service`](../internal/api/service.go#L47): the handlers define the interface they need; `TemporalService` implements it in production and `fakeService` in tests. `order` depends on concrete `inventory` and `payment` types. |
 | **Adapter** | Partial | `TemporalService` adapts the Temporal client and its errors to the `Service` interface. `ApplyInventoryCommand` adapts an activity call to a workflow Update. |
-| **Facade** | Partial | `internal/app` hides client and worker construction behind three functions. A convenience, not a subsystem boundary. |
 | **Command** | Partial | `inventory.Command` is a command *message*: data describing a request, dispatched by a `switch` in `Apply`. It is not the GoF Command pattern (no object with an `Execute` method, no undo). |
 | **CQRS** | CQRS-like only | Writes are Updates and reads are Queries, through separate handlers. Both use the same state; there is no separate read model. |
-| **Strategy** | Absent | See below. |
-| **Factory** | Absent | `NewGateway`, `NewLedger`, `NewHandler` are ordinary constructors. Nothing selects an implementation at run time. |
-| **Repository** | Absent | No persistence layer exists to hide. `catalog` is a static lookup. |
-| **Composition** | Ordinary Go | Structs hold their collaborators; `orderResponse` embeds `order.Snapshot` ([`handlers.go:47`](../internal/api/handlers.go#L47)). Not a pattern worth naming. |
+| **Strategy, Factory, Repository** | Absent | One gateway and one inventory, ordinary constructors, and no persistence layer to hide. See below. |
 | **Separation of concerns** | Implemented | HTTP, Temporal access, orchestration, seat rules, payment simulation and wiring are separate packages with one-way dependencies. |
 
-### Is the Strategy pattern used for inventory or payment?
+### Why there is no inventory or payment interface
 
-No.
+`order.Activities.Gateway` is the concrete `*payment.Gateway` ([`activities.go:14`](../internal/order/activities.go#L14)), and the order workflow refers to the inventory activity by a method on the concrete `*inventory.Activities` ([`workflow.go:300-303`](../internal/order/workflow.go#L300)). There is one implementation of each, so an interface would add a type to read and nothing to gain.
 
-- **Payment.** `order.Activities.Gateway` is the concrete `*payment.Gateway` ([`activities.go:14`](../internal/order/activities.go#L14)). There is no interface and no second implementation. Tests use the real gateway with a fixed seed.
-- **Inventory.** The order workflow refers to the activity by a method on the concrete `*inventory.Activities` ([`workflow.go:300-303`](../internal/order/workflow.go#L300)). There is no interface here either.
-
-What does exist is a **seam**, and it comes from Temporal, not from the code's design: a workflow calls an activity *by name*. Whatever is registered under `ApplyInventoryCommand` with the same signature will be called. The order workflow tests use this to substitute a fake ([`workflow_test.go:81-89`](../internal/order/workflow_test.go#L81)). That is late binding, but it is not Strategy: nothing in the code declares an abstraction or chooses between implementations.
-
-**Would adding Strategy help?** Not now. There is one payment gateway and one inventory. An interface with a single implementation would add a type to read and nothing to gain; the tests already substitute what they need. If a real provider arrives, the right moment to introduce a `PaymentGateway` interface with two methods is then, declared in the `order` package, which is the consumer.
+The seam that does exist comes from Temporal: a workflow calls an activity *by name*, so whatever is registered under `ApplyInventoryCommand` with the same signature is called. The order workflow tests use this to substitute a fake ([`workflow_test.go:81-89`](../internal/order/workflow_test.go#L81)). If a real payment provider arrives, that is the moment to declare a two-method `PaymentGateway` interface in the `order` package, which is the consumer.
 
 ---
 
@@ -704,27 +694,23 @@ So the swap is moderate and contained, and the reason is the `Ledger`'s isolatio
 
 ---
 
-## 9. SOLID and clean code
+## 9. Code quality notes
 
-| Principle | Assessment | Evidence |
-|---|---|---|
-| **Single responsibility** | Mostly held | `Ledger`: seat rules only. `Gateway`: payment simulation only. `handlers.go`: HTTP only. `service.go`: Temporal access and error translation. Weak spot: [`inventory/workflow.go`](../internal/inventory/workflow.go) holds a workflow, an activity and two client helpers in 139 lines. |
-| **Open/closed** | Not a goal here | Adding an order status means editing guards, the snapshot, the TypeScript union and the label map. Fine for six statuses; the compiler catches the TypeScript side through `Record<Order['status'], string>` ([`OrderView.tsx:7`](../web/src/OrderView.tsx#L7)). |
-| **Liskov** | Held where it applies | `fakeService` and `TemporalService` both satisfy `Service`; the handler tests rely on that. One caveat: the fake returns the service's error types directly, so only `service_test.go` and the e2e tests check that the real service produces them. |
-| **Interface segregation** | Held | `Service` has five methods and the handlers use all five. `TemporalService` holds the full `client.Client` (dozens of methods) but uses three; narrowing it would need a hand-written interface for no present benefit. |
-| **Dependency inversion** | Partial, by choice | One consumer-side interface, at the HTTP boundary. Elsewhere concrete types. |
-| **DRY** | Two deliberate repeats, one accidental | Deliberate: input rules are checked in the API and again in the workflow, with the same messages (for example "the payment code must be 5 digits" in [`handlers.go:169`](../internal/api/handlers.go#L169) and [`workflow.go:214`](../internal/order/workflow.go#L214)). The check itself is shared (`order.ValidCode`, `order.MaxSeatsPerOrder`); the messages are not. Accidental: `main`/`run` scaffolding is duplicated in the two commands; TypeScript types mirror Go by hand. |
-| **KISS** | Held | Standard library HTTP, no ORM, no DI container, no code generation, one task queue, polling instead of push. |
-| **YAGNI** | Held, one nit | No inventory interface, no event bus, no leases. Nit: `Handler.now` ([`handlers.go:27-31`](../internal/api/handlers.go#L27)) is a test seam that no test uses. |
-| **Cohesion and coupling** | Good | Packages are small and one-directional. `order` knows `inventory`'s command vocabulary, which is real coupling but the natural direction. |
+Deliberate choices:
 
-**Is it idiomatic Go?** Yes, with small blemishes.
+- **Input rules are checked twice,** in the API and again in the workflow, because the API is not the only possible client of a workflow. The check is shared (`order.ValidCode`, `order.MaxSeatsPerOrder`); the messages are repeated ([`handlers.go:169`](../internal/api/handlers.go#L169), [`workflow.go:214`](../internal/order/workflow.go#L214)).
+- **The state machine is plain conditionals.** Adding an order status means editing the guards, the snapshot, the TypeScript union and the label map. That is acceptable for six statuses, and the compiler catches the TypeScript side through `Record<Order['status'], string>` ([`OrderView.tsx:7`](../web/src/OrderView.tsx#L7)).
+- **No framework:** standard library HTTP, no ORM, no DI container, no code generation, one task queue.
 
-- Idiomatic: small packages named for what they hold; one interface, defined by its consumer; errors as values with `errors.Is`/`errors.As` and typed errors; `run() error`; `context` passed first; `slog`; table-driven tests; the standard `ServeMux`.
-- Not Java-style: no `IService`/`ServiceImpl` pairs, no getters and setters, no factories, no annotation-driven wiring.
-- Blemishes: the method [`order.inventory`](../internal/order/workflow.go#L297) has the same name as the imported `inventory` package, which reads oddly inside that method; `catalog` is package-level state reached directly by handlers, so handler tests cannot vary the flights; `TemporalService` has exported fields instead of a constructor, which is fine but inconsistent with `NewHandler`.
+Known blemishes, none of which affects behaviour:
 
-None of these justifies a change before submission.
+- [`inventory/workflow.go`](../internal/inventory/workflow.go) holds a workflow, an activity and two client helpers in 139 lines.
+- The `main`/`run` scaffolding is duplicated in the two commands.
+- `fakeService` returns the service's error types directly, so only `service_test.go` and the e2e tests check that the real service produces them.
+- `Handler.now` ([`handlers.go:27-31`](../internal/api/handlers.go#L27)) is a test seam that no test uses.
+- The method [`order.inventory`](../internal/order/workflow.go#L297) has the same name as the imported `inventory` package.
+- `catalog` is package-level state reached directly by handlers, so handler tests cannot vary the flights.
+- `TemporalService` has exported fields instead of a constructor, unlike `NewHandler`.
 
 ---
 
@@ -758,7 +744,7 @@ Tests are layered so that each rule is checked at the cheapest level that can ch
 | No tests for `config.Load` | Low. A bad default or parse would show at start-up. |
 | `TemporalService` methods are exercised only end to end | Low. `translate` has unit tests; the rest is thin. |
 | No React component tests; only pure functions are tested | Medium for UI regressions. The pages were checked by hand and by screenshots. |
-| Worker crash and server restart are manual | Medium. Scripted in the README demo table, not automated. |
+| Worker crash and server restart are manual | Medium. The steps are in the README's testing section; they are not automated. |
 | Several workers | Not tested at all. |
 | Load beyond 20 simultaneous requests for one flight | Not tested. |
 | The stall fix | Statistical evidence on the dev server (0 of 240 runs), not proof, and no multi-node cluster. |
@@ -817,10 +803,10 @@ The source of truth for an order is a Temporal Query, which cannot be subscribed
 - A real provider with durable idempotency keys is what makes a retried charge safe. The simulated gateway's keys live in one process.
 - A charge whose outcome is unknown needs reconciliation before any decision. The workflow would first ask the provider what happened to that idempotency key (or wait for its notification). Only then can it choose: if the charge exists, book the seats, or void or refund it if they can no longer be booked; if it does not exist, retry or release the seats. Releasing seats or refunding on a guess can leave a paying customer without seats, or return money that was never taken. None of this exists today: if all five charge attempts fail, the order fails and releases its seats without knowing whether the provider charged.
 - A worker crash during validation uses one of the three attempts. Counting only real declines would need a workflow-level loop instead of the activity retry policy. The same choice is why the page cannot show "attempt 2 of 3": workflow code cannot see a running activity's attempt number.
+- A repeated `POST /orders` creates an extra empty order, which expires. An `Idempotency-Key` header used as the workflow ID would prevent it.
 
 ### Operations
 
-- **Retention.** A finished order is readable until the namespace's retention period removes it (24 hours on the dev server). After that the API returns 404. A system of record for bookings would need to be fed before then.
-- **Sensitive data.** The payment code is in the event history unencrypted. A Payload Codec with a codec server is the standard fix.
-- **Access control.** The order ID is the only credential.
-- **Observability.** No metrics or tracing. The first alert to add is workflow task schedule-to-start latency, which is the metric that shows the stall.
+- **Retention.** After the namespace's retention period removes a finished order (24 hours on the dev server), the API returns 404. A system of record for bookings would need to be fed before then.
+- **Sensitive data.** A Payload Codec with a codec server is the standard way to encrypt the payment code in the event history.
+- **Observability.** The first alert to add is workflow task schedule-to-start latency, which is the metric that shows the stall. Under a burst the server still aborts and retries some Updates, which slows them ([debugging.md](debugging.md)).
