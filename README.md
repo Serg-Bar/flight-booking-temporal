@@ -2,12 +2,21 @@
 
 A flight seat reservation and payment system: a Go REST API and a Go Temporal worker behind a small React and TypeScript app, running against `temporal server start-dev`.
 
-## System overview
+## Overview
 
-- A user creates an order for a flight, selects seats and pays with a 5-digit code.
-- **One workflow per order** runs it end to end: a 15-minute seat hold that restarts on seat changes and releases the seats on expiry, payment validation (10 s per attempt, 3 attempts, 15% simulated failure), then charge, booking and confirmation, or failure with a reason.
-- **One workflow per flight** owns the seat inventory and applies seat commands one at a time, which prevents double booking.
-- The web app shows the order status and the seat timer, with distinct feedback for a seat conflict, an expired hold, a failed payment and an unknown outcome.
+A user creates an order for a flight, selects seats and pays with a 5-digit code. **One workflow per order** runs the order end to end. **One workflow per flight** owns the seat inventory and applies seat commands one at a time, which prevents double booking.
+
+## Requirements and implementation
+
+| Requirement | Implementation |
+|---|---|
+| Go REST server, Go Temporal workers, Temporal dev server, web app | `cmd/api`, `cmd/worker`, `make temporal`, and a React and TypeScript app in `web` |
+| A Temporal workflow that implements the entire order | `OrderWorkflow`, one per order, from creation to a terminal status |
+| Select and change seats; a 15-minute hold that restarts on a change and is released automatically | The `setSeats` Update and a workflow timer; expiry releases the seats |
+| A 5-digit payment code: 10 s timeout, 3 attempts, 15% simulated failure, then failure with a clear message | The `ValidatePayment` activity's retry policy and a simulated gateway; the order becomes `FAILED` with a reason and releases its seats |
+| The user sees the order status and the seat timer | Polling that adapts to the status, and a countdown from the server's `expiresAt` |
+| Seat inventory handled inside the system | `FlightWorkflow`, one entity workflow per flight, around a plain Go `Ledger` |
+| Graceful failure handling with user feedback | Distinct API errors and page states for a seat conflict, an expired hold, a failed payment and an unknown outcome |
 
 ## Architecture
 
@@ -63,22 +72,11 @@ flowchart TB
 
 Solid arrows represent runtime communication. Dotted arrows represent logical orchestration rather than direct function calls.
 
-Temporal Server manages durable workflow histories, task scheduling, timers and retries. The Go worker polls the task queue and executes the registered workflow and activity code.
+The API is stateless: it validates input and turns requests into Temporal start, Update and Query calls. The worker runs both workflows and their activities. Workflow state is durable in Temporal; the simulated payment gateway's state is in worker memory and is not.
 
-Each workflow owns its business state. Workflow state is reconstructed through deterministic replay of its event history.
+The [code walkthrough](docs/code-walkthrough.md) covers the packages, the runtime flows and the concurrency rules, with code references.
 
-The simulated payment gateway maintains non-durable state in worker memory, unlike the durable workflow state managed by Temporal.
-
-- **Go REST API** (`internal/api`): stateless; validates input and turns requests into Temporal start, Update and Query calls.
-- **`OrderWorkflow`** (`internal/order`): owns an order's status, seats, version and hold timer, and runs its payment.
-- **`FlightWorkflow` and `Ledger`** (`internal/inventory`): a long-running workflow per flight around a plain Go `Ledger` that holds the seat rules.
-- **Activities:** `ApplyInventoryCommand` sends a seat command to the flight; `ValidatePayment` and `ChargePayment` call the gateway; `SendConfirmation` logs.
-- **Simulated payment gateway** (`internal/payment`): random latency, a configurable failure rate, charges de-duplicated by idempotency key.
-- **React frontend** (`web`): polls the API and shows a local countdown.
-
-The optional [code walkthrough](docs/code-walkthrough.md) explains the code file by file.
-
-## Running the application
+## Setup and configuration
 
 Prerequisites: Go 1.26+, the [Temporal CLI](https://docs.temporal.io/cli) (`brew install temporal` on macOS), and Node 20.19+ or 22.12+. Frontend dependencies install on first use.
 
@@ -106,7 +104,7 @@ Environment variables; the defaults follow the assignment.
 | `TEMPORAL_NAMESPACE` | `default` | both | Temporal namespace |
 | `API_ADDR` | `:8080` | api | Listen address |
 
-## Application walkthrough
+## Application screenshots
 
 Seats marked with a cross (booked) or a clock (held, shown to customers as "temporarily unavailable") belong to other orders.
 
@@ -122,7 +120,7 @@ A confirmed order in the Temporal UI: one `OrderWorkflow` run with its two Updat
 
 More: [flight selection](docs/screenshots/01-flight-selection.png) · [seat map](docs/screenshots/02-seat-map.png) · [payment processing](docs/screenshots/04-payment-processing.png) · [seat conflict](docs/screenshots/08-seat-conflict.png)
 
-## API
+## REST API
 
 | Method & path | Purpose | Responses |
 |---|---|---|
@@ -142,25 +140,25 @@ Order statuses: `PENDING` → `SEATS_HELD` → `PAYMENT_PROCESSING` → `CONFIRM
 
 ## Key architecture decisions
 
-Code references and the full reasoning are in the [walkthrough](docs/code-walkthrough.md#4-concurrency-and-distributed-system-correctness).
+Code references are in the [walkthrough](docs/code-walkthrough.md#4-concurrency-and-correctness).
 
-**Temporal as the durable state store.** Temporal is the only durable application state store in the current implementation; the simulated payment gateway keeps separate, non-durable state in worker memory. The assignment names entity workflows as an option for inventory, and one store leaves nothing else to run. *Trade-off:* reads need a running worker and depend on history retention.
+**Temporal as the only durable state store.** The assignment names entity workflows as an option for inventory, and one store leaves nothing else to run. *Trade-off:* reads need a running worker and depend on history retention.
 
-**One workflow per order, one per flight.** An order reaches its flight through an activity that sends a Temporal Update. *Trade-off:* no transaction spans the two workflows, so they can disagree for a while. The system is designed to converge: the order retries its idempotent inventory command until the flight answers. That holds only while Temporal and a worker are available and both workflows can keep executing, with no guaranteed upper bound.
+**One workflow per order, one per flight.** An order reaches its flight through an activity that sends a Temporal Update. *Trade-off:* no transaction spans the two workflows, so they can disagree for a while. The order retries its idempotent inventory command until the flight answers. That converges only while Temporal and a worker are available and both workflows keep executing, with no guaranteed upper bound.
 
 **A single writer prevents double booking.** Workflow code runs one coroutine at a time and switches only where one blocks. The flight's Update handler never blocks and a hold is all-or-nothing, so each seat command completes before the next starts, without locks or transactions. *Trade-off:* a flight's commands are serial.
 
 **A workflow mutex in the order.** Order handlers do block, so the hold timer, a seat change and a payment can interleave. One `workflow.Mutex`, one rule: take the mutex, re-check the state, then act. Accepting a payment sets the status under the mutex and stops the hold timer, so queued seat changes and second payments are refused. *Trade-off:* requests queue behind a slow inventory call.
 
-**Inventory sequence numbers and order versions.** Activities are at-least-once, so each inventory command carries a per-order sequence number: a repeat gets the stored result, an older one is `stale` and changes nothing, also across continue-as-new. The order's `version` refuses stale browser requests the same way. *Trade-off:* the ledger keeps a record per order.
+**Inventory sequence numbers and order versions.** Activities are at-least-once, so each inventory command carries a per-order sequence number: a repeat gets the stored result, and an older one is `stale` and changes nothing, also across continue-as-new. The order's `version` refuses stale browser requests the same way. *Trade-off:* the ledger keeps a record per order.
 
 **Payment idempotency, and its limit.** Four layers guard against a duplicate charge: one workflow per order, one accepted payment per order, one scheduled charge per workflow, and the order ID as the gateway's idempotency key. Temporal does not make an external side effect exactly-once: the last layer is only as durable as the gateway's key store, and the simulated gateway keeps its keys in one worker's memory. If the worker crashes after the gateway call and before Temporal records the result, or the retry runs in a second worker, the retry charges again. With this gateway the system does not guarantee at most one charge across worker crashes or several workers.
 
 **Failure handling.** All explicitly handled business failure paths release the seats through the inventory activity: expiry, three failed validations, the 45 s validation limit, and a failed charge. The release waits for a worker. A forcibly terminated workflow and an unexpected terminal failure release nothing.
 
-**Continue-as-new.** Temporal limits a run to 2,000 Updates, so the flight workflow continues as new, carrying its ledger, once a run has handled `FLIGHT_UPDATE_BUDGET` commands (default 500) or earlier if Temporal suggests it. The budget is a configurable threshold, not a hard limit: it is checked after a workflow task's handlers have run, so a run can handle a few more. Tested with a budget of 5 under concurrent load. *Trade-off:* the payload size limit bounds the ledger.
+**Continue-as-new.** Temporal limits a run to 2,000 Updates, so the flight workflow continues as new, carrying its ledger, once a run has handled `FLIGHT_UPDATE_BUDGET` commands (a threshold, not a hard limit) or earlier if Temporal suggests it. Tested with a budget of 5 under concurrent load. *Trade-off:* the payload size limit bounds the ledger.
 
-**Adaptive polling.** The browser polls every 5 s before payment, every 1 s during payment or while an outcome is unknown, and stops at a terminal status. After a failed or expired order the seat map keeps refreshing until it no longer shows the seats as this order's, because the order reports its status slightly before the flight releases them. Whether another order then takes them does not matter. The countdown runs locally from the server's `expiresAt`; the workflow's timer does the expiring. A Temporal Query cannot be subscribed to, so SSE or WebSockets would still poll Temporal on the server or need an event pipeline. *Trade-off:* a change the client did not cause appears at the next poll. The 5 s is the normal polling interval, not a latency guarantee: a slow or failed request, or a hidden tab, makes it longer.
+**Adaptive polling.** The browser polls every 5 s before payment, every 1 s during payment or while an outcome is unknown, and stops at a terminal status. After a failed or expired order the seat map keeps refreshing until it no longer shows any seat as this order's. The countdown runs locally from the server's `expiresAt`; the workflow's timer does the expiring. *Trade-off:* a change the client did not cause appears at the next poll, and 5 s is the normal polling interval, not a latency guarantee.
 
 ## Testing and verification
 
@@ -182,7 +180,7 @@ make e2e    # end-to-end against a real dev server started by the test (~45 s)
 - Worker crash during payment (`PAYMENT_LATENCY=8s make worker`, pay, restart the worker). Observed: when the worker was back within the 45 s validation window, the order completed; when it was back later, the order failed, released its seats and made no charge. These are results of manual runs, not a guaranteed recovery: an attempt lost in the crash counts as one of the three, and the remaining attempts can still fail.
 - Server restart (`make temporal` again): orders, holds and timers survive.
 
-**Not tested:** several workers, React components, and load beyond 20 simultaneous requests for one flight. The walkthrough lists [every level and gap](docs/code-walkthrough.md#10-testing-strategy-and-gaps).
+**Not tested:** several workers, React components, and load beyond 20 simultaneous requests for one flight. The walkthrough lists [each test level and the gaps](docs/code-walkthrough.md#7-testing).
 
 ## Debugging investigation
 
@@ -194,9 +192,9 @@ make e2e    # end-to-end against a real dev server started by the test (~45 s)
 
 Full investigation: [docs/debugging.md](docs/debugging.md).
 
-## Known limitations and production considerations
+## Known limitations
 
-The right-hand column lists options, not implemented features. The walkthrough gives [the reasoning](docs/code-walkthrough.md#11-limitations-and-production-evolution).
+The right-hand column lists options, not implemented features.
 
 | Limitation | Production consideration |
 |---|---|
@@ -205,9 +203,9 @@ The right-hand column lists options, not implemented features. The walkthrough g
 | An order and its flight can disagree, with no guaranteed bound on how long. | Acceptable here. PostgreSQL alone would not change it: the database and the workflow history still commit separately. |
 | Seat commands are processed serially per flight: ample here, a bottleneck for a very busy flight. | At higher scale, I would evaluate whether measured throughput, query requirements, data retention, or operational constraints justify moving inventory to a transactional database such as PostgreSQL. |
 | A terminated or unexpectedly failed order workflow leaves its seats held. A terminated flight workflow loses its inventory. | Hold leases that stay pinned during payment; restricted terminate permissions |
-| A finished order is readable only until namespace retention removes it (24 h on the dev server). The ledger carries one record per order into every new run. | A system of record for bookings; pruning with a fence that still refuses late commands |
+| A finished order is readable only until namespace retention removes it (24 h on the dev server). The ledger carries one record per order into every new run. | A system of record for bookings; pruning that still refuses late commands |
 | No authentication: the order ID is the access token. The payment code is never logged or returned, but is stored unencrypted in the event history. | User accounts and order ownership; a Payload Codec |
-| Reads need a running worker (503 otherwise), and every open page polls every 1 to 5 s. | A read model fed by workflow events; SSE, with a broker as transport only |
+| Reads need a running worker (503 otherwise), and every open page polls every 1 to 5 s. | A read model fed by workflow events; server push |
 | One worker on the dev server, with no metrics or tracing. Several workers were not tested. | A real cluster and a multi-worker test; alerting on workflow task schedule-to-start latency |
 
 ## Assumptions
