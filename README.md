@@ -13,51 +13,63 @@ A flight seat reservation and payment system: a Go REST API and a Go Temporal wo
 
 ```mermaid
 flowchart TB
-    web["React web app<br/>adaptive polling, local countdown"]
-    api["Go REST API<br/>stateless, Temporal client"]
+    web["React web app<br/>Adaptive polling, local countdown"]
+    api["Go REST API<br/>Stateless, Temporal client"]
 
-    subgraph temporal["Temporal dev server: stores state and dispatches tasks, runs no application code"]
-        svc["Temporal service<br/>records events, timers and retries"]
-        db[("SQLite file<br/>workflow event histories")]
-        tq[["Task queue: flight-booking"]]
+    subgraph temporal["Temporal dev server: durable state and task orchestration"]
+        svc["Temporal service<br/>Event history, timers and retries"]
+        db[("SQLite file<br/>Workflow event histories")]
+        tq[["Task Queue: flight-booking<br/>Workflow and Activity tasks"]]
+        svc --- db
+        svc --> tq
     end
 
-    subgraph worker["Go worker process: runs all application code"]
+    subgraph worker["Go worker process: executes workflows and activities"]
         subgraph wf["Workflows: orchestration and state"]
-            order["OrderWorkflow, one per order<br/>owns status, seats, version, hold timer"]
-            flight["FlightWorkflow, one per flight<br/>owns the seat inventory (Ledger)"]
+            order["OrderWorkflow: one per order<br/>Owns status, seats, version and hold timer"]
+            flight["FlightWorkflow: one per flight<br/>Owns seat inventory through Ledger"]
         end
-        subgraph act["Activities: side effects"]
+
+        subgraph act["Activities: I/O and non-deterministic operations"]
             inv["ApplyInventoryCommand"]
             pay["ValidatePayment<br/>ChargePayment"]
-            conf["SendConfirmation<br/>logs, stands in for email or SMS"]
+            conf["SendConfirmation<br/>Simulated email or SMS"]
         end
-        gw["Simulated payment gateway<br/>in worker memory,<br/>stands in for an external provider"]
+
+        gw["Simulated payment gateway<br/>Non-durable worker memory<br/>Represents an external provider"]
     end
 
-    web -->|"REST /api"| api
-    api -->|"start workflow, Update, Query"| svc
-    svc --- db
-    svc --> tq
-    tq -->|"workflow and activity tasks, polled by the worker"| worker
-    order -.->|"schedules activities"| act
-    inv -.->|"Update via Temporal: seat command"| flight
-    pay -->|"validate, charge"| gw
+    web <-->|"HTTP REST /api"| api
+    api <-->|"Start Workflow, Update, Query"| svc
+    worker <-->|"Long polling / task delivery"| tq
+    worker -->|"Task results and workflow commands"| svc
+
+    order -.->|"Schedules activity"| inv
+    order -.->|"Schedules activity"| pay
+    order -.->|"Schedules activity"| conf
+    inv -.->|"Update via Temporal Client"| flight
+    pay -->|"Validate and charge"| gw
 
     classDef orchestration fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef execution fill:#dcfce7,stroke:#15803d,color:#111827
     classDef storage fill:#f3f4f6,stroke:#4b5563,color:#111827
     classDef external fill:#ffedd5,stroke:#c2410c,color:#111827
+
     class order,flight orchestration
     class inv,pay,conf execution
     class svc,db,tq storage
     class gw external
 ```
 
-Dotted arrows are logical: a workflow records a command, the Temporal service queues a task, and the worker picks it up.
+Solid arrows represent runtime communication. Dotted arrows represent logical orchestration rather than direct function calls.
+
+Temporal Server manages durable workflow histories, task scheduling, timers and retries. The Go worker polls the task queue and executes the registered workflow and activity code.
+
+Each workflow owns its business state. Workflow state is reconstructed through deterministic replay of its event history.
+
+The simulated payment gateway maintains non-durable state in worker memory, unlike the durable workflow state managed by Temporal.
 
 - **Go REST API** (`internal/api`): stateless; validates input and turns requests into Temporal start, Update and Query calls.
-- **Temporal server and worker** (`cmd/worker`): the server stores workflow histories, fires timers and dispatches tasks; the worker runs all workflow and activity code.
 - **`OrderWorkflow`** (`internal/order`): owns an order's status, seats, version and hold timer, and runs its payment.
 - **`FlightWorkflow` and `Ledger`** (`internal/inventory`): a long-running workflow per flight around a plain Go `Ledger` that holds the seat rules.
 - **Activities:** `ApplyInventoryCommand` sends a seat command to the flight; `ValidatePayment` and `ChargePayment` call the gateway; `SendConfirmation` logs.
