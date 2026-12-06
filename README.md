@@ -74,8 +74,6 @@ Solid arrows represent runtime communication. Dotted arrows represent logical or
 
 The API is stateless: it validates input and turns requests into Temporal start, Update and Query calls. The worker runs both workflows and their activities. Workflow state is durable in Temporal; the simulated payment gateway's state is in worker memory and is not.
 
-The [code walkthrough](docs/code-walkthrough.md) covers the packages, the runtime flows and the concurrency rules, with code references.
-
 ## Setup and configuration
 
 Prerequisites: Go 1.26+, the [Temporal CLI](https://docs.temporal.io/cli) (`brew install temporal` on macOS), and Node 20.19+ or 22.12+. Frontend dependencies install on first use.
@@ -140,8 +138,6 @@ Order statuses: `PENDING` → `SEATS_HELD` → `PAYMENT_PROCESSING` → `CONFIRM
 
 ## Key architecture decisions
 
-Code references are in the [walkthrough](docs/code-walkthrough.md#4-concurrency-and-correctness).
-
 **Temporal as the only durable state store.** The assignment names entity workflows as an option for inventory, and one store leaves nothing else to run. *Trade-off:* reads need a running worker and depend on history retention.
 
 **One workflow per order, one per flight.** An order reaches its flight through an activity that sends a Temporal Update. *Trade-off:* no transaction spans the two workflows, so they can disagree for a while. The order retries its idempotent inventory command until the flight answers. That converges only while Temporal and a worker are available and both workflows keep executing, with no guaranteed upper bound.
@@ -180,7 +176,7 @@ make e2e    # end-to-end against a real dev server started by the test (~45 s)
 - Worker crash during payment (`PAYMENT_LATENCY=8s make worker`, pay, restart the worker). Observed: when the worker was back within the 45 s validation window, the order completed; when it was back later, the order failed, released its seats and made no charge. These are results of manual runs, not a guaranteed recovery: an attempt lost in the crash counts as one of the three, and the remaining attempts can still fail.
 - Server restart (`make temporal` again): orders, holds and timers survive.
 
-**Not tested:** several workers, React components, and load beyond 20 simultaneous requests for one flight. The walkthrough lists [each test level and the gaps](docs/code-walkthrough.md#7-testing).
+**Not tested:** several workers, React components, and load beyond 20 simultaneous requests for one flight.
 
 ## Debugging investigation
 
