@@ -3,3 +3,6 @@ web/node_modules/
 web/dist/
 .claude/
 .DS_Store
+# Local environment files. None is needed: every setting has a default.
+.env
+.env.*
