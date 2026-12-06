@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { api, ApiError, type Order, type OrderStatus } from './api';
+import { api, ApiError, type Order, type OrderStatus } from '../api';
 import { orderPollInterval, remainingMs, seatPollInterval } from './polling';
 import { showsOwnHold } from './seats';
 

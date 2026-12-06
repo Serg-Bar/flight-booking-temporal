@@ -1,6 +1,6 @@
 import { useState, type KeyboardEvent } from 'react';
-import type { Flight, Seat } from './api';
-import { Icon } from './icons';
+import type { Flight, Seat } from '../api';
+import { Icon } from '../components/Icon';
 import { seatView, type SeatView } from './seats';
 
 interface Props {

@@ -1,5 +1,5 @@
 // Pure rules for how a seat is shown, kept separate so they can be tested.
-import type { Seat } from './api';
+import type { Seat } from '../api';
 
 export const MAX_SEATS = 6;
 

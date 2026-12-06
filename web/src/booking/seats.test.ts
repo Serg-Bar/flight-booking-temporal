@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Seat } from './api';
+import type { Seat } from '../api';
 import { listSeats, seatView, showsOwnHold } from './seats';
 
 const seat = (status: Seat['status'], mine = false): Seat => ({ id: '7C', status, mine });

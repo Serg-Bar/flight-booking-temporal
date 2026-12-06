@@ -1,5 +1,5 @@
 // Pure rules for polling and the countdown, kept separate so they can be tested.
-import type { OrderStatus } from './api';
+import type { OrderStatus } from '../api';
 
 export const TERMINAL: readonly OrderStatus[] = ['CONFIRMED', 'FAILED', 'EXPIRED'];
 

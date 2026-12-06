@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { api, type Flight } from './api';
-import { Icon } from './icons';
-import { Loading, Notice, OrderView } from './OrderView';
+import { OrderView } from './booking/OrderView';
+import { Icon } from './components/Icon';
+import { Loading } from './components/Loading';
+import { Notice } from './components/Notice';
 
 interface Current {
   flightId: string;

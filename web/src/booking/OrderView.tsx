@@ -1,38 +1,16 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { api, ApiError, outcomeUnknown, type Flight, type Order, type OrderStatus } from './api';
+import { api, ApiError, outcomeUnknown, type Flight, type Order } from '../api';
+import { Icon } from '../components/Icon';
+import { Loading } from '../components/Loading';
+import { Notice } from '../components/Notice';
+import { Countdown } from './Countdown';
 import { useCountdown, useOrder, useSeats } from './hooks';
-import { Icon, type IconName } from './icons';
-import { formatCountdown, isTerminal } from './polling';
+import { OrderStatusPanel } from './OrderStatusPanel';
+import { PaymentForm } from './PaymentForm';
+import { isTerminal } from './polling';
 import { SeatLegend, SeatMap } from './SeatMap';
 import { listSeats, MAX_SEATS } from './seats';
-
-type Tone = 'info' | 'progress' | 'success' | 'warning' | 'danger' | 'neutral';
-
-const STATUS: Record<OrderStatus, { tone: Tone; icon: IconName; title: string; text?: string }> = {
-  PENDING: {
-    tone: 'info',
-    icon: 'seat',
-    title: 'Choose your seats',
-    text: `Select up to ${MAX_SEATS} seats, then reserve them. Reserved seats are held for you while you pay.`,
-  },
-  SEATS_HELD: {
-    tone: 'info',
-    icon: 'check',
-    title: 'Seats reserved',
-    text: 'Pay before the timer runs out to keep your seats.',
-  },
-  PAYMENT_PROCESSING: {
-    tone: 'progress',
-    icon: 'spinner',
-    title: 'Processing payment',
-    text: 'Validating your payment. Failed attempts are retried automatically, up to 3 times.',
-  },
-  CONFIRMED: { tone: 'success', icon: 'check', title: 'Booking confirmed', text: 'A confirmation has been sent.' },
-  // The text for these two is the reason the server gives.
-  FAILED: { tone: 'danger', icon: 'alert', title: 'Payment failed' },
-  EXPIRED: { tone: 'neutral', icon: 'clock', title: 'Reservation expired' },
-};
 
 /** The parts of an order that a seat change or payment alters, as one comparable value. */
 type OrderState = string;
@@ -53,7 +31,6 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
   const remaining = useCountdown(order);
 
   const [selected, setSelected] = useState<string[]>([]);
-  const [code, setCode] = useState('');
   // A definite refusal of the last request. taken lists the seats of a seat conflict.
   const [refusal, setRefusal] = useState<{ what: Change; message: string; taken: string[] }>();
 
@@ -79,7 +56,7 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
     queryClient.setQueryData(['order', orderId], o);
     void queryClient.invalidateQueries({ queryKey: ['seats', flight.id] });
   };
-  const onError = (what: Change) => (e: Error, _vars: void, sentAt?: OrderState) => {
+  const onError = (what: Change) => (e: Error, _vars: unknown, sentAt?: OrderState) => {
     if (outcomeUnknown(e)) {
       // Not a failure: the request may still be applied.
       if (sentAt !== undefined) setUnconfirmed({ what, sentAt });
@@ -102,7 +79,7 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
     onError: onError('seats'),
   });
   const pay = useMutation({
-    mutationFn: () => api.pay(orderId, code),
+    mutationFn: (code: string) => api.pay(orderId, code),
     onMutate,
     onSuccess: onOrder,
     onError: onError('payment'),
@@ -156,12 +133,6 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
   const tooMany = selected.length > MAX_SEATS;
   const canReserve = changed && selected.length > 0 && !tooMany && blocked.length === 0 && !holdSeats.isPending;
 
-  const submitPayment = (e: FormEvent) => {
-    e.preventDefault();
-    if (code.length === 5 && !pay.isPending && !changed) pay.mutate();
-  };
-
-  const status = STATUS[order.status];
   const seatsLabel = order.status === 'CONFIRMED' ? 'Booked seats' : 'Reserved seats';
 
   return (
@@ -233,15 +204,7 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
       </section>
 
       <aside className="panel summary" aria-label="Your booking">
-        <div className={`status status-${status.tone}`} role="status" aria-live="polite">
-          <span className="status-icon">
-            <Icon name={status.icon} size={22} />
-          </span>
-          <div>
-            <h2 className="status-title">{status.title}</h2>
-            <p>{order.failureReason ?? status.text}</p>
-          </div>
-        </div>
+        <OrderStatusPanel order={order} />
 
         {remaining !== undefined && <Countdown remaining={remaining} />}
 
@@ -289,26 +252,7 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
         )}
 
         {order.status === 'SEATS_HELD' && (
-          <form onSubmit={submitPayment} className="pay">
-            <label htmlFor="code">Payment code</label>
-            <input
-              id="code"
-              inputMode="numeric"
-              autoComplete="off"
-              pattern="\d{5}"
-              maxLength={5}
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
-              placeholder="12345"
-              aria-describedby="code-hint"
-            />
-            <p id="code-hint" className="hint">
-              {changed ? 'Reserve your updated seats before paying.' : 'Enter the 5-digit code to pay for your seats.'}
-            </p>
-            <button type="submit" className="button button-block" disabled={code.length !== 5 || pay.isPending || changed}>
-              {pay.isPending ? 'Submitting…' : 'Pay'}
-            </button>
-          </form>
+          <PaymentForm seatsChanged={changed} submitting={pay.isPending} onPay={(code) => pay.mutate(code)} />
         )}
 
         {isTerminal(order.status) && (
@@ -326,59 +270,3 @@ export function OrderView({ flight, orderId, onRestart }: { flight: Flight; orde
 
 /** Server messages are lower-case fragments; show them as a sentence. */
 const sentence = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? '' : '.') : s);
-
-function Countdown({ remaining }: { remaining: number }) {
-  const urgent = remaining < 60_000;
-  const totalSeconds = Math.ceil(remaining / 1000);
-  return (
-    <div className={`countdown ${urgent ? 'is-urgent' : ''}`}>
-      <span className="eyebrow">Time left to pay</span>
-      <strong
-        className="countdown-time"
-        role="timer"
-        aria-label={`${Math.floor(totalSeconds / 60)} minutes ${totalSeconds % 60} seconds left to pay`}
-      >
-        {formatCountdown(remaining)}
-      </strong>
-      <p>
-        {remaining === 0
-          ? 'Time is up. Checking your reservation…'
-          : urgent
-            ? 'Less than a minute left. Pay now, or your seats will be released.'
-            : 'Changing seats restarts the timer.'}
-      </p>
-      {/* Announced once when it appears, not every second. */}
-      <span className="sr-only" aria-live="polite">
-        {urgent ? 'Less than one minute left to pay for your seats.' : ''}
-      </span>
-    </div>
-  );
-}
-
-export function Notice(props: {
-  tone: Tone;
-  icon: IconName;
-  title: string;
-  role: 'alert' | 'status';
-  action?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <div className={`notice notice-${props.tone}`} role={props.role}>
-      <Icon name={props.icon} />
-      <div>
-        <strong>{props.title}</strong>
-        <p>{props.children}</p>
-        {props.action}
-      </div>
-    </div>
-  );
-}
-
-export function Loading({ children }: { children: ReactNode }) {
-  return (
-    <p className="loading" role="status">
-      <Icon name="spinner" /> {children}
-    </p>
-  );
-}
