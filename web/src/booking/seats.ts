@@ -52,7 +52,11 @@ export function seatView(id: string, seat: Seat | undefined, selected: boolean, 
   return { kind, selected, conflict, canToggle, label: `Seat ${id}, ${state}` };
 }
 
-/** Whether the seat map still shows this order holding (not booking) any seat. */
+/**
+ * Whether the seat map still shows this order holding (not booking) any seat.
+ * It asks only whether a seat is still this order's, not whether it is free
+ * again: a released seat that another order takes at once also ends it.
+ */
 export function showsOwnHold(seats?: Seat[]): boolean {
   return !!seats?.some((s) => s.mine && s.status === 'held');
 }

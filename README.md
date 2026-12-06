@@ -101,7 +101,7 @@ Environment variables; the defaults follow the assignment.
 | `PAYMENT_FAILURE_RATE` | `0.15` | worker | Simulated validation failure rate |
 | `PAYMENT_ALWAYS_FAIL_CODE` | `00000` | worker | A code that always fails, to demo the failure path |
 | `PAYMENT_LATENCY` | `1500ms` | worker | Maximum simulated latency of one validation call |
-| `FLIGHT_UPDATE_BUDGET` | `500` | worker | Commands a flight workflow run handles before continue-as-new. Read only when a flight workflow is first started. |
+| `FLIGHT_UPDATE_BUDGET` | `500` | worker | Default threshold: commands a flight workflow run handles before it continues as new. Not a hard limit: a run can handle a few more, and continues as new earlier if Temporal suggests it. Read only when a flight workflow is first started. |
 | `TEMPORAL_ADDRESS` | `localhost:7233` | both | Temporal frontend |
 | `TEMPORAL_NAMESPACE` | `default` | both | Temporal namespace |
 | `API_ADDR` | `:8080` | api | Listen address |
@@ -158,9 +158,9 @@ Code references and the full reasoning are in the [walkthrough](docs/code-walkth
 
 **Failure handling.** All explicitly handled business failure paths release the seats through the inventory activity: expiry, three failed validations, the 45 s validation limit, and a failed charge. The release waits for a worker. A forcibly terminated workflow and an unexpected terminal failure release nothing.
 
-**Continue-as-new.** Temporal limits a run to 2,000 Updates, so the flight workflow continues as new after at least 500 commands, carrying its ledger. Tested with a budget of 5 under concurrent load. *Trade-off:* the payload size limit bounds the ledger.
+**Continue-as-new.** Temporal limits a run to 2,000 Updates, so the flight workflow continues as new, carrying its ledger, once a run has handled `FLIGHT_UPDATE_BUDGET` commands (default 500) or earlier if Temporal suggests it. The budget is a configurable threshold, not a hard limit: it is checked after a workflow task's handlers have run, so a run can handle a few more. Tested with a budget of 5 under concurrent load. *Trade-off:* the payload size limit bounds the ledger.
 
-**Adaptive polling.** The browser polls every 5 s before payment, every 1 s during payment or while an outcome is unknown, and stops at a terminal status. After a failed or expired order the seat map keeps refreshing until it shows the released seats as free, because the order reports its status slightly before the flight frees them. The countdown runs locally from the server's `expiresAt`; the workflow's timer does the expiring. A Temporal Query cannot be subscribed to, so SSE or WebSockets would still poll Temporal on the server or need an event pipeline. *Trade-off:* up to 5 s of delay for a change the client did not cause.
+**Adaptive polling.** The browser polls every 5 s before payment, every 1 s during payment or while an outcome is unknown, and stops at a terminal status. After a failed or expired order the seat map keeps refreshing until it no longer shows the seats as this order's, because the order reports its status slightly before the flight releases them. Whether another order then takes them does not matter. The countdown runs locally from the server's `expiresAt`; the workflow's timer does the expiring. A Temporal Query cannot be subscribed to, so SSE or WebSockets would still poll Temporal on the server or need an event pipeline. *Trade-off:* a change the client did not cause appears at the next poll. The 5 s is the normal polling interval, not a latency guarantee: a slow or failed request, or a hidden tab, makes it longer.
 
 ## Testing and verification
 
@@ -169,7 +169,9 @@ make test   # Go vet + unit/workflow/API tests with -race, frontend tests and ty
 make e2e    # end-to-end against a real dev server started by the test (~45 s)
 ```
 
-**Automated, on the final code:** 38 Go tests, 22 frontend tests and 6 end-to-end tests pass, also from a clean copy of the repository. The end-to-end suite passed 19 of 19 full runs, and the seat-race test 240 of 240 runs under heavy parallel load. Eight deliberate bugs, introduced one at a time in a scratch copy, were each caught by at least one test. These are results of repeated runs, not a guarantee.
+**Automated, on the final code:** 38 Go tests, 24 frontend tests and 6 end-to-end tests pass, also from a clean copy of the repository.
+
+**Earlier verification, not repeated since:** before the later frontend changes, the end-to-end suite passed 19 of 19 full runs, and the seat-race test 240 of 240 runs under heavy parallel load. Eight deliberate bugs, introduced one at a time in a scratch copy, were each caught by at least one test. The Go code those runs exercised has changed only in comments since. These are results of repeated runs, not a guarantee.
 
 - **Business rules:** in the ledger tests a conflict changes nothing, and duplicate and stale commands are harmless.
 - **Concurrency:** the hold timer fires while a seat change is in flight (`TestTimerFiresWhileSeatChangeInFlight`); queued seat changes and second payments are refused while paying (`TestRequestsQueuedBehindSeatChange`); 20 concurrent requests for the same seats leave exactly one holder, with a continue-as-new on the way (e2e `TestSeatRace`).
@@ -177,7 +179,7 @@ make e2e    # end-to-end against a real dev server started by the test (~45 s)
 
 **Manual only,** against the real stack:
 
-- Worker crash during payment (`PAYMENT_LATENCY=8s make worker`, pay, restart the worker): the order completes if the worker returns within 45 s; otherwise it fails, releases its seats and makes no charge.
+- Worker crash during payment (`PAYMENT_LATENCY=8s make worker`, pay, restart the worker). Observed: when the worker was back within the 45 s validation window, the order completed; when it was back later, the order failed, released its seats and made no charge. These are results of manual runs, not a guaranteed recovery: an attempt lost in the crash counts as one of the three, and the remaining attempts can still fail.
 - Server restart (`make temporal` again): orders, holds and timers survive.
 
 **Not tested:** several workers, React components, and load beyond 20 simultaneous requests for one flight. The walkthrough lists [every level and gap](docs/code-walkthrough.md#10-testing-strategy-and-gaps).

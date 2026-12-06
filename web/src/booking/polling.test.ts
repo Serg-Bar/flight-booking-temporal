@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import type { Seat } from '../api';
 import { formatCountdown, isTerminal, orderPollInterval, remainingMs, seatPollInterval } from './polling';
+import { showsOwnHold } from './seats';
 
 describe('orderPollInterval', () => {
   it('polls fast while payment is processing', () => {
@@ -32,6 +34,15 @@ describe('seatPollInterval', () => {
     for (const s of ['CONFIRMED', 'FAILED', 'EXPIRED'] as const) {
       expect(seatPollInterval(s, true)).toBe(1000);
       expect(seatPollInterval(s, false)).toBe(false);
+    }
+  });
+  it('stops once the released seats are another order’s, without waiting for them to be free', () => {
+    const takenAtOnce: Seat[] = [
+      { id: '7C', status: 'held', mine: false },
+      { id: '7D', status: 'booked', mine: false },
+    ];
+    for (const s of ['FAILED', 'EXPIRED'] as const) {
+      expect(seatPollInterval(s, showsOwnHold(takenAtOnce))).toBe(false);
     }
   });
   it('does not treat the order’s own hold as stale while it is still open', () => {

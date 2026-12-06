@@ -447,9 +447,9 @@ sequenceDiagram
 
 Without the mutex the main loop would expire the order and send `release` while the `hold` was still in flight, and the handler would then set `SEATS_HELD` on an expired order. [`TestTimerFiresWhileSeatChangeInFlight`](../internal/order/workflow_test.go#L300) covers both outcomes of the slow change (success and conflict).
 
-The browser does not decide expiry. It shows a countdown from `expiresAt` corrected by `serverTime` ([`polling.ts:51`](../web/src/booking/polling.ts#L51)) and refetches once, 750 ms after the expected expiry ([`hooks.ts:23-28`](../web/src/booking/hooks.ts#L23)).
+The browser does not decide expiry. It shows a countdown from `expiresAt` corrected by `serverTime` ([`polling.ts:52`](../web/src/booking/polling.ts#L52)) and refetches once, 750 ms after the expected expiry ([`hooks.ts:23-28`](../web/src/booking/hooks.ts#L23)).
 
-A failed or expired order reports its status slightly before the flight workflow frees its seats, so a single seat-map refresh at that moment can still show them as held. The seat map is therefore refreshed every second after the order ends for as long as it still shows this order holding a seat ([`polling.ts:41`](../web/src/booking/polling.ts#L41)).
+A failed or expired order reports its status slightly before the flight workflow frees its seats, so a single seat-map refresh at that moment can still show them as held. The seat map is therefore refreshed every second after the order ends for as long as it still shows this order holding a seat ([`polling.ts:42`](../web/src/booking/polling.ts#L42)). The condition is that no seat is this order's any more ([`seats.ts:60`](../web/src/booking/seats.ts#L60)), not that the seats are free, so it also ends when another order takes them at once.
 
 ### H. Worker crash and recovery
 
@@ -472,7 +472,7 @@ Other restarts:
 
 ### I. Continue-as-new
 
-A `FlightWorkflow` never completes, so its history would grow without bound, and Temporal limits a run to 2,000 Updates. After `FLIGHT_UPDATE_BUDGET` commands (default 500) the run hands its state to a fresh run:
+A `FlightWorkflow` never completes, so its history would grow without bound, and Temporal limits a run to 2,000 Updates. Once a run has handled `FLIGHT_UPDATE_BUDGET` commands, or earlier if Temporal suggests continue-as-new, it hands its state to a fresh run. The budget is a configurable threshold (default 500), not a hard limit:
 
 ```go
 // internal/inventory/workflow.go:64-76
@@ -733,7 +733,7 @@ Tests are layered so that each rule is checked at the cheapest level that can ch
 | Order workflow | [`order/workflow_test.go`](../internal/order/workflow_test.go) | 15 | Every status transition, timer behaviour, and the interleavings in section 4. Temporal's test environment with time skipping: a 15-minute hold runs in milliseconds. |
 | Gateway | [`gateway_test.go`](../internal/payment/gateway_test.go) | 4 | 50 concurrent charges with one key create one charge; the failure rate over 20,000 calls. |
 | API | [`handlers_test.go`](../internal/api/handlers_test.go), [`service_test.go`](../internal/api/service_test.go) | 9 | Status codes, validation before Temporal, error translation against real SDK error values. |
-| Frontend | [`polling.test.ts`](../web/src/booking/polling.test.ts), [`seats.test.ts`](../web/src/booking/seats.test.ts), [`api.test.ts`](../web/src/api.test.ts) | 22 | Poll intervals (including the seat map after the order ends), countdown arithmetic, "outcome unknown", the version sent with a seat change, how each seat is shown and labelled. |
+| Frontend | [`polling.test.ts`](../web/src/booking/polling.test.ts), [`seats.test.ts`](../web/src/booking/seats.test.ts), [`api.test.ts`](../web/src/api.test.ts) | 24 | Poll intervals (including the seat map after the order ends), countdown arithmetic, "outcome unknown", the version sent with a seat change, how each seat is shown and labelled. |
 | End to end | [`e2e/e2e_test.go`](../e2e/e2e_test.go) | 6 | The real worker and API against a real dev server, including the 20-request race and real 10-second timeouts. |
 
 **How the order workflow tests fake the inventory.** They register the real activity type and replace its behaviour with a real `Ledger` behind a lock ([`workflow_test.go:28-43`](../internal/order/workflow_test.go#L28), [`81-89`](../internal/order/workflow_test.go#L81)). The seat rules in those tests are therefore the production rules. `slowCommand` delays one chosen command on the workflow clock, which is how a seat change is kept "in flight" while a timer fires.

@@ -35,7 +35,8 @@ export function orderPollInterval(status?: OrderStatus, awaitingOutcome = false)
  * - Terminal, and the map still shows this order holding seats: every second.
  *   A failed or expired order reports its status slightly before the flight
  *   frees its seats, so one refresh at that moment can still see them held.
- *   Without this the map would keep showing released seats as held.
+ *   Without this the map would keep showing released seats as held. It ends
+ *   as soon as no seat is this order's, whoever holds the seats by then.
  * - Otherwise: never; the seats can no longer change for this order.
  */
 export function seatPollInterval(status?: OrderStatus, mapShowsOwnHold = false): number | false {

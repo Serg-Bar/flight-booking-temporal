@@ -42,6 +42,10 @@ describe('showsOwnHold', () => {
     expect(showsOwnHold([seat('booked', true), seat('held'), seat('available')])).toBe(false);
     expect(showsOwnHold(undefined)).toBe(false);
   });
+  it('is false once a released seat belongs to another order, held or booked', () => {
+    expect(showsOwnHold([seat('held', false)])).toBe(false);
+    expect(showsOwnHold([seat('booked', false)])).toBe(false);
+  });
 });
 
 describe('listSeats', () => {
